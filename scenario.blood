@@ -1,0 +1,104 @@
+/// A selection is tied to a root alias AND its target. The helper validates both
+/// against a fresh snapshot before comparing the reachable store paths.
+namespace leech
+
+@derive(Eq) pub enum ScenarioAction { Choose, Report, Select(u64), Search(str), Why(str), Page(bool), Clear, Preview, Edit, Selected }
+struct RootChoice { id: str, label: str }
+struct Scenario {
+    open: bool = false
+    preview: bool = false
+    only_selected: bool = false
+    choices: Vec<RootChoice> = []
+    selected: Vec<str> = []
+    visible: Vec<u64> = []
+    page: u64 = 0
+    query: str = ""
+    why: str = ""
+    lines: Vec<str> = []
+}
+
+priv const ROOT_PAGE: u64 = 10
+priv const MAX_SELECTED: u64 = 128
+
+priv fn root_row(line: str) -> bool {
+    if line.len() < 67 || !line.starts_with("@") || line.byte(65) != ' ' { return false }
+    for i in 1..65u64 {
+        let c = line.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+fn Scenario.receive(mut s: Scenario, lines: Vec<str>) {
+    s.lines.clear()
+    for line in lines {
+        if !s.preview && root_row(line) {
+            s.choices.push(RootChoice { id: line[1..65].clone(), label: line[66..line.len()].clone() })
+        } else { s.lines.push(line.clone()) }
+    }
+    if !s.preview { s.filter_roots() }
+}
+
+fn Scenario.filter_roots(mut s: Scenario) {
+    s.visible.clear()
+    let q = std.text.lower(s.query.trim())
+    for i in 0..s.choices.len() {
+        let choice = s.choices[i]
+        if s.only_selected && !s.selected.contains(choice.id) { continue }
+        if q.is_empty() || std.text.lower(choice.label).contains(q) { s.visible.push(i) }
+    }
+    s.page = std.num.min(s.page, s.visible.len().saturating_sub(1) / ROOT_PAGE)
+}
+
+fn App.scenario_action(mut a: App, action: ScenarioAction) {
+    if !a.nix_open || a.nix_loading { return }
+    if action is .Report { a.scenario = Scenario {}; return }
+    if action is .Choose {
+        a.scenario = Scenario { open: true }
+        a.nix_loading = true
+        a.jobs.push(.Simulate { ids: [], why: "" })
+        return
+    }
+    if !a.scenario.open { return }
+    if action is .Edit { a.scenario.preview = false; a.scenario.lines.clear(); return }
+    if a.scenario.preview { return }
+    match action {
+        .Search(text) => { a.scenario.query = text.clone(); a.scenario.page = 0; a.scenario.filter_roots() }
+        .Why(text) => a.scenario.why = text.clone()
+        .Page(next) => {
+            if !next { a.scenario.page = a.scenario.page.saturating_sub(1) }
+            else if (a.scenario.page + 1) * ROOT_PAGE < a.scenario.visible.len() { a.scenario.page += 1 }
+        }
+        .Selected => {
+            a.scenario.only_selected = !a.scenario.only_selected
+            a.scenario.query = ""
+            a.scenario.page = 0
+            a.scenario.filter_roots()
+        }
+        .Clear => {
+            a.scenario.selected.clear()
+            a.scenario.only_selected = false
+            a.scenario.filter_roots()
+        }
+        .Select(i) => {
+            if i >= a.scenario.choices.len() || !a.scenario.visible.contains(i) { return }
+            let id = a.scenario.choices[i].id.clone()
+            for j in 0..a.scenario.selected.len() {
+                if a.scenario.selected[j] == id {
+                    let _ = a.scenario.selected.try_remove(j)
+                    if a.scenario.only_selected { a.scenario.filter_roots() }
+                    return
+                }
+            }
+            if a.scenario.selected.len() < MAX_SELECTED { a.scenario.selected.push(move id) }
+        }
+        .Preview => {
+            if a.scenario.selected.is_empty() { return }
+            a.scenario.preview = true
+            a.scenario.lines.clear()
+            a.nix_loading = true
+            a.jobs.push(.Simulate { ids: a.scenario.selected.clone(), why: a.scenario.why.trim() })
+        }
+        _ => {}
+    }
+}

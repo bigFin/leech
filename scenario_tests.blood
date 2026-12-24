@@ -1,0 +1,89 @@
+namespace leech
+
+priv const FIRST_ID: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const SECOND_ID: str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+
+test "What if selects stable root identities across filters and keeps the map read only" {
+    if !std.os.linux() { return }
+    let a = App { place: "/tmp", disk: Disk.new("/tmp", 0), nix_open: true }
+    a.filters.query = "saved"
+    a.act(.Scenario(.Choose))
+    assert a.nix_loading && a.jobs.len() == 1 && a.jobs[0] is .Simulate { ids, .. } && ids.is_empty()
+    a.jobs.clear()
+    a.take(.Simulation(["Old generations", "@$FIRST_ID 10 GiB system-42-link", "@$SECOND_ID 7 GiB other", "@invalid warning"]))
+    assert a.scenario.choices.len() == 2 && a.scenario.lines.len() == 2
+    a.act(.Scenario(.Select(0)))
+    a.act(.Scenario(.Search("OTHER")))
+    assert a.scenario.visible.len() == 1 && a.scenario.visible[0] == 1
+    a.act(.Scenario(.Select(1)))
+    a.act(.Scenario(.Selected))
+    assert a.scenario.visible.len() == 2
+    a.act(.Scenario(.Why("  gcc  ")))
+    a.act(.Scenario(.Preview))
+    a.act(.Drain)
+    a.act(.MoveBulk)
+    a.act(.Scenario(.Preview))
+    assert a.jobs.len() == 1 && a.jobs[0] is .Simulate { ids, why } && ids.len() == 2 && ids[0] == FIRST_ID && ids[1] == SECOND_ID && why == "gcc"
+    a.jobs.clear()
+    a.take(.Simulation(["2 GiB", "kept by another root"]))
+    assert a.scenario.preview && a.scenario.lines.len() == 2 && a.scenario.selected.len() == 2
+    a.act(.Scenario(.Edit))
+    a.act(.Scenario(.Select(0)))
+    assert a.scenario.selected.len() == 1 && a.scenario.visible.len() == 1
+    a.act(.Scenario(.Clear))
+    a.act(.Scenario(.Preview))
+    assert a.jobs.is_empty() && !a.scenario.preview
+    a.act(.CloseNix)
+    assert !a.nix_open && a.filters.query == "saved" && !a.scenario.open
+}
+
+test "What if header and picker respond to pointer events at minimum width" {
+    if !std.os.linux() { return }
+    let a = App { place: "/tmp", disk: Disk.new("/tmp", 0), nix_open: true }
+    a.resize(900.0, 640.0)
+    let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x: 615.0, y: 45.0 }, draw, test_action)
+    scene.input_with(mut a, .Up { x: 615.0, y: 45.0 }, draw, test_action)
+    assert a.scenario.open && a.nix_loading
+    a.jobs.clear()
+    a.take(.Simulation(["@$FIRST_ID system-42-link"]))
+    scene.invalidate()
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x: 55.0, y: 170.0 }, draw, test_action)
+    scene.input_with(mut a, .Up { x: 55.0, y: 170.0 }, draw, test_action)
+    assert a.scenario.selected.len() == 1
+    scene.invalidate()
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x: 805.0, y: 595.0 }, draw, test_action)
+    scene.input_with(mut a, .Up { x: 805.0, y: 595.0 }, draw, test_action)
+    assert a.nix_loading && a.scenario.preview && a.jobs.len() == 1
+    a.act(.CloseNix)
+    a.take(.Simulation(["late result"]))
+    assert !a.nix_loading && !a.scenario.open && a.scenario.lines.is_empty()
+}
+
+test "What if paging keeps selection by ID and refresh discards stale IDs" {
+    if !std.os.linux() { return }
+    let a = App { place: "/tmp", disk: Disk.new("/tmp", 0), nix_open: true }
+    a.act(.Scenario(.Choose))
+    let lines: Vec<str> = []
+    for i in 0..12u64 {
+        let suffix = if i < 10 { "0$i" } else { "$i" }
+        lines.push("@${FIRST_ID[0..62]}$suffix root-$i")
+    }
+    a.take(.Simulation(move lines))
+    a.act(.Scenario(.Page(true)))
+    assert a.scenario.page == 1
+    a.act(.Scenario(.Select(11)))
+    a.act(.Scenario(.Search("root-11")))
+    assert a.scenario.page == 0 && a.scenario.visible.len() == 1
+    assert a.scenario.selected[0] == a.scenario.choices[11].id
+    a.act(.RefreshNix)
+    assert a.nix_loading && a.scenario.selected.is_empty() && a.scenario.choices.is_empty()
+    a.take(.Simulation(["GC roots changed. Refresh to choose roots."]))
+    assert a.scenario.lines.len() == 1 && !a.nix_loading
+    a.act(.Scenario(.Report))
+    assert a.nix_open && !a.scenario.open
+}

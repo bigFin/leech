@@ -7,10 +7,14 @@ In JSON, profile_generations and other_roots refer to root_targets by store path
 Unique bytes are not a removal estimate: aliases and GC policies can pin paths.
 GC eligible NAR bytes cover only paths with Nix size metadata; print-dead can
 also list unregistered paths such as leftover lock files.
+
+Simulation only queries the store. Nix's root query may tidy stale internal
+root records; it does not remove any selected root or collect store paths.
 """
 
 import argparse
-from collections import defaultdict
+from collections import defaultdict, deque
+import hashlib
 import json
 import os
 import re
@@ -22,8 +26,11 @@ import sys
 BATCH_BYTES = 64 * 1024
 BATCH_PATHS = 1024
 TIMEOUT = 180
+CHOOSER_LINES = 5000
+CHOOSER_BYTES = 850_000
 STORE_PATH = re.compile(r'/+(?:[^/\r\n]+/)*[0-9a-z]{32}-[a-zA-Z0-9+._?=-]+\Z')
 GENERATION = re.compile(r'(.+)-([0-9]+)-link\Z')
+ROOT_ID = re.compile(r'[0-9a-f]{64}\Z')
 
 
 class ReportError(Exception):
@@ -155,11 +162,16 @@ def profile_status(profile, generation_links):
     return None
 
 
-def find_profiles(roots):
+def profile_directories():
     state_dir = os.environ.get('NIX_STATE_DIR', '/nix/var/nix')
     system_profiles = os.path.join(state_dir, 'profiles') + '/'
     xdg_state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
     user_profiles = os.path.join(xdg_state, 'nix', 'profiles') + '/'
+    return system_profiles, user_profiles
+
+
+def find_profiles(roots):
+    profile_dirs = profile_directories()
     candidates = defaultdict(list)
     for target, aliases in roots.items():
         for alias in aliases:
@@ -172,7 +184,7 @@ def find_profiles(roots):
         active = profile_status(profile, {row[0] for row in rows})
         # Standard directories cover system and per-user profiles. Also
         # recognize custom profiles when their selection link identifies them.
-        if not (active or profile.startswith((system_profiles, user_profiles))
+        if not (active or profile.startswith(profile_dirs)
                 or os.path.dirname(profile).endswith('/nix/profiles')):
             continue
         for alias, generation, target in sorted(rows, key=lambda row: (-row[1], row[0], row[2])):
@@ -334,15 +346,321 @@ def human(report, show_all=False):
     return '\n'.join(lines)
 
 
+def root_id(alias, target):
+    # Use the filesystem bytes, including surrogateescaped names. NUL cannot
+    # occur in a path, so it separates the two fields without ambiguity.
+    return hashlib.sha256(os.fsencode(alias) + b'\0' + os.fsencode(target)).hexdigest()
+
+
+def scenario_roots(queries):
+    roots = parse_roots(queries.gc('--print-roots'))
+    profiles = {(row['root'], row['target']): row for row in find_profiles(roots)}
+    alias_counts = defaultdict(int)
+    for aliases in roots.values():
+        for alias in aliases:
+            alias_counts[alias] += 1
+    rows = {}
+    state_dir = os.environ.get('NIX_STATE_DIR', '/nix/var/nix')
+    transient_dirs = ('/proc', '/sys', '/dev', '/run', '/var/run', os.path.join(state_dir, 'temproots'))
+    active_links = {base + '/' + name for base in ('/run', '/var/run', os.path.join(state_dir, 'gcroots'))
+                    for name in ('booted-system', 'current-system')}
+    active_links.update(row['profile'] for row in profiles.values() if row['status'] == 'active')
+    active_links.add(os.path.expanduser('~/.nix-profile'))
+    profile_dirs = profile_directories()
+    for target, aliases in roots.items():
+        for alias in aliases:
+            profile = profiles.get((alias, target))
+            path = os.path.normpath(alias)
+            generation = GENERATION.fullmatch(path)
+            if (path in active_links or (profile and profile['status'] == 'active')
+                    or (path.startswith(profile_dirs) and not generation)):
+                status = 'active'
+            elif not alias.startswith('/') or any(path == base or path.startswith(base + '/')
+                                                  for base in transient_dirs):
+                status = 'transient'
+            elif alias_counts[alias] != 1:
+                status = 'unknown'
+            elif profile:
+                status = profile['status']
+            elif generation:
+                # A custom profile may have an unreadable selector or its
+                # active generation may be absent from this root listing.
+                status = 'unknown'
+            else:
+                status = 'persistent'
+            identifier = root_id(alias, target)
+            rows[identifier] = dict(id=identifier, root=alias, target=target, status=status)
+            if profile:
+                rows[identifier].update(profile=profile['profile'], generation=profile['generation'])
+    return rows
+
+
+def selectable(row):
+    return row['status'] in ('old', 'persistent')
+
+
+def stable_roots(rows):
+    return {key: row for key, row in rows.items() if row['status'] != 'transient'}
+
+
+def chooser(queries):
+    before = scenario_roots(queries)
+    info = queries.path_info({row['target'] for row in before.values() if selectable(row)}, recursive=True)
+    after = scenario_roots(queries)
+    if stable_roots(before) != stable_roots(after):
+        return 'GC roots or profile selections changed. Refresh to choose roots.'
+    rows = sorted((row for row in after.values() if selectable(row)),
+                  key=lambda row: (row['status'] != 'old', row.get('profile', ''),
+                                   -row.get('generation', 0), row['root']))
+    totals = {}
+    lines, used = [], 0
+    truncated = 'More roots are available; use the CLI to select an absolute root alias.'
+    # Leave room for the advice and count final newlines (including print's).
+    for row in rows:
+        target = row['target']
+        if target not in totals:
+            paths, _ = reachable([row], info)
+            totals[target] = (sum(info[path][0] for path in paths)
+                              if paths.keys() <= info.keys() else None)
+        total = totals[target]
+        if total is None:
+            continue
+        kind = 'old' if row['status'] == 'old' else 'root'
+        label = one_line(f'{kind} | {size_label(total)} NAR closure | {row["root"]}')
+        line = f'@{row["id"]} {label}'
+        size = len(line.encode('utf-8')) + 1
+        if len(lines) >= CHOOSER_LINES - 1 or used + size + len(truncated) + 1 > CHOOSER_BYTES:
+            lines.append(truncated)
+            break
+        lines.append(line)
+        used += size
+    return '\n'.join(lines) or 'No old generations or persistent roots with known sizes to choose.'
+
+
+def resolve_selection(rows, ids, aliases):
+    selected, rejected = set(), []
+    by_alias = defaultdict(list)
+    for row in rows.values():
+        by_alias[row['root']].append(row)
+
+    def resolve(row, description):
+        if row is None:
+            rejected.append(f'{description} not found; refresh the root list.')
+        elif not selectable(row):
+            rejected.append(f'{row["root"]} is {row["status"]} and cannot be excluded.')
+        else:
+            selected.add(row['id'])
+
+    for identifier in dict.fromkeys(ids):
+        resolve(rows.get(identifier), f'Root ID {identifier}')
+    for alias in dict.fromkeys(aliases):
+        matches = by_alias[alias]
+        if len(matches) > 1:
+            rejected.append(f'{alias} maps to multiple targets and cannot be excluded.')
+        else:
+            resolve(matches[0] if matches else None, f'Root alias {alias}')
+    return selected, rejected
+
+
+def reachable(rows, info):
+    # Multi-source BFS gives the closure union and one shortest witness per
+    # path. Record predecessors, not whole chains, so sharing and cycles cost
+    # no more memory than the number of distinct reachable objects.
+    parent, starts, pending = {}, {}, deque()
+    for row in rows:
+        target = row['target']
+        if target not in parent:
+            parent[target] = None
+            starts[target] = row
+            pending.append(target)
+    while pending:
+        path = pending.popleft()
+        for ref in info.get(path, (0, ()))[1]:
+            if ref not in parent:
+                parent[ref] = path
+                pending.append(ref)
+    return parent, starts
+
+
+def package_name(path):
+    return os.path.basename(path).partition('-')[2]
+
+
+def matches_why(path, term):
+    if term.startswith('/'):
+        return path == term
+    return term.casefold() in package_name(path).casefold()
+
+
+def simulate(queries, ids, aliases, why):
+    before = scenario_roots(queries)
+    selected, rejected = resolve_selection(before, ids, aliases)
+    warnings = ['NAR size is not disk space. No selected roots are removed; no collection runs.',
+                'GC policy (keep-outputs, keep-derivations) can change actual eligibility.',
+                'Nix observations are not atomic; roots and running processes can change.',
+                'Nix may tidy stale internal root records when listing roots.']
+    report = dict(excluded_roots=[before[key] for key in sorted(selected)] if not rejected else [],
+                  rejected=rejected, snapshot_changed=False, warnings=warnings,
+                  why_filter=why, incremental_nar_bytes=None, shared_nar_bytes=None,
+                  freed_paths=[], shared_paths=[], why=[], missing_paths=[])
+    if rejected:
+        return report
+    info = queries.path_info({row['target'] for row in before.values()}, recursive=True)
+    after = scenario_roots(queries)
+    if stable_roots(before) != stable_roots(after):
+        report['snapshot_changed'] = True
+        warnings.append('GC roots or profile selections changed. Refresh and retry.')
+        return report
+
+    # Keep transient targets seen in either sample: process churn should not
+    # inflate the estimate. Prefer current aliases for the retention witness.
+    def remaining_order(row):
+        return (row['status'] == 'transient', row['id'] not in after, row['root'], row['target'])
+
+    remaining_rows = sorted((dict(row, observed_at_snapshot_end=key in after)
+                             for key, row in (before | after).items() if key not in selected),
+                            key=remaining_order)
+    live, starts = reachable(remaining_rows, info)
+    excluded, _ = reachable(report['excluded_roots'], info)
+    missing = (live.keys() | excluded.keys()) - info.keys()
+    report['missing_paths'] = sorted(missing)
+    if missing:
+        warnings.append(f'{len(missing):,} reachable paths lack metadata; no complete estimate.')
+
+    # The order is breadth-first: a predecessor always precedes its children.
+    retained_by = {}
+    for path, parent in live.items():
+        retained_by[path] = starts[path] if parent is None else retained_by[parent]
+
+    def path_details(paths, retained=False):
+        ordered = sorted(paths, key=lambda path: (-info.get(path, (-1,))[0], path))
+        return [dict(path=path, nar_bytes=info.get(path, (None,))[0],
+                     **({'retained_by': retained_by[path]} if retained else {})) for path in ordered]
+
+    # A missing reference could also point back to an apparently freed path.
+    # Don't label any path freed until we know the remaining closure is complete.
+    if not missing:
+        freed = path_details(excluded.keys() - live.keys())
+        report['incremental_nar_bytes'] = sum(row['nar_bytes'] for row in freed)
+        report['freed_paths'] = freed
+    shared = path_details(excluded.keys() & live.keys(), retained=True)
+    report['shared_paths'] = shared
+    if not missing:
+        report['shared_nar_bytes'] = sum(row['nar_bytes'] for row in shared)
+
+    if why is not None:
+        matches = (path for path in live.keys() | excluded.keys() if matches_why(path, why))
+        for row in path_details(matches):
+            path = row['path']
+            row.update(in_excluded_closure=path in excluded, retained_by=retained_by.get(path),
+                       chain=[], status='unknown' if missing else 'would be freed')
+            if path in live:
+                row['status'] = 'retained'
+                while path is not None:
+                    row['chain'].append(path)
+                    path = live[path]
+                row['chain'].reverse()
+            report['why'].append(row)
+    return report
+
+
+def human_simulation(report, show_all=False, gui=False):
+    def label(path):
+        return path if show_all else package_name(path)
+
+    def limited(rows, limit, description):
+        if not show_all and len(rows) > limit:
+            return rows[:limit], [f'  {len(rows) - limit:,} more {description}; use --all or --json.']
+        return rows, []
+
+    def retained_root(row):
+        alias = row['root']
+        return alias if row['observed_at_snapshot_end'] else f'{alias} (seen earlier)'
+
+    lines = ['Read-only Nix root simulation (store references only)']
+    lines.extend(report['warnings'])
+    if report['rejected'] or report['snapshot_changed']:
+        lines.append('No estimate for this selection.')
+        rows, extra = limited(report['rejected'], 15, 'rejected selections')
+        lines.extend(f'Not excluded: {item}' for item in rows)
+        lines.extend(extra)
+    else:
+        roots = report['excluded_roots']
+        if roots:
+            size = report['incremental_nar_bytes']
+            lines.append(f'Incremental NAR size: {size_label(size)} across {len(report["freed_paths"]):,} '
+                         'paths' if size is not None else 'Incremental NAR size: unavailable.')
+            lines.append(f'Excluded roots ({len(roots):,}):')
+            rows, extra = limited(roots, 5, 'excluded roots')
+            lines.extend(f'  {row["root"]}' + (f' -> {row["target"]} (@{row["id"]})' if show_all else '')
+                         for row in rows)
+            lines.extend(extra)
+            for key, title in [('freed_paths', 'Largest newly unrooted packages'),
+                               ('shared_paths', 'Largest shared packages (still retained)')]:
+                rows, extra = limited(report[key], 8, 'packages')
+                if key == 'shared_paths':
+                    title += f' — {size_label(report["shared_nar_bytes"])} NAR'
+                lines.append(f'{title} ({len(report[key]):,}):')
+                for row in rows:
+                    suffix = f' — via {retained_root(row["retained_by"])}' if 'retained_by' in row else ''
+                    lines.append(f'  {size_label(row["nar_bytes"]):>10}  {label(row["path"])}{suffix}')
+                lines.extend(extra)
+        if report['why_filter'] is not None:
+            rows, extra = limited(report['why'], 6 if gui else 8, 'matches')
+            lines.append(f'Why: {report["why_filter"]} ({len(report["why"]):,} matches)')
+            for row in rows:
+                lines.append(f'  {label(row["path"])}: {row["status"]}')
+                if row['retained_by']:
+                    lines.append(f'    Remaining root: {retained_root(row["retained_by"])}')
+                    chain = list(map(label, row['chain']))
+                    if show_all or gui:
+                        if gui and len(chain) > 5:
+                            chain = chain[:2] + [f'… {len(chain) - 4:,} steps; see --all'] + chain[-2:]
+                        lines.extend(f'    -> {step}' for step in chain)
+                    else:
+                        lines.append(f'    Chain: {" -> ".join(chain)}')
+            lines.extend(extra)
+        if show_all and report['missing_paths']:
+            lines.append('Missing metadata:')
+            lines.extend(f'  {path}' for path in report['missing_paths'])
+    if gui and len(lines) > 80:
+        lines = lines[:79] + ['More details are available from the CLI with --all or --json.']
+    return '\n'.join(map(one_line, lines))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     output = parser.add_mutually_exclusive_group()
     output.add_argument('--json', action='store_true', help='emit the full report as JSON')
     output.add_argument('--all', action='store_true', help='emit the full report as human-readable text')
+    output.add_argument('--gui', action='store_true', help='list selectable roots or preview selected IDs')
+    parser.add_argument('--exclude-id', action='append', default=[], metavar='ID',
+                        help='simulate excluding a root ID from --gui (repeatable)')
+    parser.add_argument('--exclude-root', action='append', default=[], metavar='ABSOLUTE_ALIAS',
+                        help='simulate excluding a root by its exact absolute alias (repeatable)')
+    parser.add_argument('--why', metavar='PATH_OR_NAME',
+                        help='show one remaining root and dependency chain for matching store paths')
     args = parser.parse_args(argv)
+    if any(not ROOT_ID.fullmatch(identifier) for identifier in args.exclude_id):
+        parser.error('--exclude-id requires a 64-character lowercase hexadecimal ID')
+    if any(not alias.startswith('/') for alias in args.exclude_root):
+        parser.error('--exclude-root requires an absolute root alias')
+    if args.gui and (args.exclude_root or (args.why is not None and not args.exclude_id)):
+        parser.error('--gui previews require --exclude-id; use --exclude-root or --why alone outside --gui')
     try:
-        report = collect(NixQueries())
-        print(json.dumps(report) if args.json else human(report, args.all))
+        queries = NixQueries()
+        if args.gui and not args.exclude_id:
+            print(chooser(queries))
+        elif args.exclude_id or args.exclude_root or args.why is not None:
+            report = simulate(queries, args.exclude_id, args.exclude_root, args.why)
+            print(json.dumps(report) if args.json else human_simulation(report, args.all, args.gui))
+            # The GUI uses stdout as the preview, including actionable stale
+            # selection messages. CLI callers can detect a rejected request.
+            if not args.gui and (report['rejected'] or report['snapshot_changed']):
+                return 1
+        else:
+            report = collect(queries)
+            print(json.dumps(report) if args.json else human(report, args.all))
     except ReportError as error:
         message = f'nix-report: {error}'
         if not (args.json or args.all):

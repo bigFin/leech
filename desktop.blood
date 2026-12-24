@@ -130,8 +130,11 @@ fn reveal_items(path: str) -> str {
 }
 
 /// The packaged helper uses the machine's Nix client. Cancel it on window shutdown.
-fn nix_report(closing: std.sync.Atomic<bool>) -> Vec<str> needs { std.sys.Process } {
+fn nix_report(closing: std.sync.Atomic<bool>, simulate: bool, ids: Vec<str>, why: str) -> Vec<str> needs { std.sys.Process } {
     let cmd = std.sys.command("leech-nix-report")
+    if simulate { std.sys.arg(mut cmd, "--gui") }
+    for id in ids { std.sys.arg(mut cmd, "--exclude-id=$id") }
+    if !why.is_empty() { std.sys.arg(mut cmd, "--why=$why") }
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false }
     try {
         let child = std.sys.spawn_io(cmd, options)?

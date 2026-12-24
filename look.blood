@@ -846,28 +846,81 @@ priv fn nix_view(a: App, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, .RefreshNix)
     v.col("nix", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(24.0), style: v.style(ui.Style { bg: .Some(ink(BG, 1.0)) }) }) { mut v =>
         v.row("heading", ui.Box { h: .Fixed(42.0), gap: 10.0, align: .Center }) { mut v =>
-            v.text("title", "Nix store", font(mut v, 24.0, ui.FACE_SEMIBOLD, 1.0))
+            v.text("title", if a.scenario.open { "Nix store  /  What if?" } else { "Nix store" }, font(mut v, 24.0, ui.FACE_SEMIBOLD, 1.0))
             v.space()
+            if !a.nix_loading && a.scenario.open {
+                if a.scenario.preview { v.button_box("edit", "Edit selection", .Fixed(112.0), .Fixed(32.0), control(mut v, true), .Scenario(.Edit)) }
+                v.button_box("report", "Overview", .Fixed(88.0), .Fixed(32.0), control(mut v, false), .Scenario(.Report))
+            } else if !a.nix_loading {
+                v.button_box("choose", "What if?", .Fixed(96.0), .Fixed(32.0), control(mut v, true), .Scenario(.Choose))
+            }
             if !a.nix_loading { v.button_box("refresh", "Refresh", .Fixed(82.0), .Fixed(32.0), control(mut v, false), .RefreshNix) }
             v.button_box("close", "Back to map", .Fixed(110.0), .Fixed(32.0), control(mut v, true), .CloseNix)
         }
-        v.text("info", "Read only  ·  Refresh with Ctrl+R. Press Esc to return to your scan.", font(mut v, 13.0, ui.FACE_REGULAR, 0.74))
+        v.text("info", if a.scenario.open { "Simulation only. No roots or files will change. Refresh clears the selection." } else { "Read only  ·  Refresh with Ctrl+R. Press Esc to return to your scan." }, font(mut v, 13.0, ui.FACE_REGULAR, 0.74))
         if a.nix_loading {
             v.text("pending", "Checking garbage collection roots and generations…", font(mut v, 15.0, ui.FACE_MEDIUM, 0.9))
         }
-        v.scroll("report", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            for i in 0..a.nix_lines.len() {
-                let line = a.nix_lines[i]
+        if a.scenario.open && a.nix_loading { return }
+        if a.scenario.open && !a.scenario.preview { scenario_picker(a.scenario, a.w, mut v); return }
+        let lines = if a.scenario.open { a.scenario.lines.view_of() } else { a.nix_lines.view_of() }
+        v.scroll(if a.scenario.open { "preview_report" } else { "report" }, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in 0..lines.len {
+                let line = lines[i]
                 if line.is_empty() { v.spacer("gap$i", .Fill, .Fixed(12.0)); continue }
-                let heading = line.starts_with("Profile generations") || line.starts_with("Other root targets")
+                let heading = line.starts_with("Profile generations") || line.starts_with("Other root targets") || line.starts_with("Largest ") || line.starts_with("Why:") || line.starts_with("Incremental NAR")
                 let size: f32 = if i == 0 { 18.0 } else if heading { 16.0 } else { 14.0 }
-                let color: u32 = if line.starts_with("Warning:") { 0xffb489 } else if heading { 0xff7788 } else { BONE }
+                let color: u32 = if line.starts_with("Warning:") || line.starts_with("No estimate") || line.starts_with("Not excluded:") { 0xffb489 } else if heading { 0xff7788 } else { BONE }
                 let face = ui.Font.sized(size, ui.FACE_MONO)
                 let label = fit(mut v, line, a.w - 84.0, face, .Middle)
                 v.row("line$i", ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
                     v.text("value", label, v.style(ui.Style { font: face, color: .Some(ink(color, 0.94)) }))
                 }
             }
+        }
+    }
+}
+
+priv fn scenario_picker(s: Scenario, width: f32, mut v: ui.View<Msg>) {
+    let input = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(ink(BONE, 1.0))
+        bg: .Some(ink(SOLID, 1.0)), border_w: 1.0, border: .Some(ink(0x513339, 1.0))
+        radius: 7.0, pad: ui.Insets.xy(10.0, 6.0), caret_ink: .Some(ink(0xff988a, 1.0))
+    })
+    v.row("filters", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+        v.field("filter", "Filter generations or root paths", s.query, ui.FieldSpec { w: .Fixed(280.0), h: .Fixed(34.0), style: input }) { move text => .Scenario(.Search(move text)) }
+        v.button_box("selected", if s.only_selected { "Show all" } else { "Selected (${s.selected.len()})" }, .Fixed(125.0), .Fixed(32.0), control(mut v, s.only_selected), .Scenario(.Selected))
+        if !s.selected.is_empty() { v.button_box("clear", "Clear", .Fixed(64.0), .Fixed(32.0), control(mut v, false), .Scenario(.Clear)) }
+        v.space()
+        if s.page > 0 { v.button_box("prev", "Previous", .Fixed(76.0), .Fixed(32.0), control(mut v, false), .Scenario(.Page(false))) }
+        v.text("page", if s.visible.is_empty() { "0 matches" } else { "${s.page + 1} / ${(s.visible.len() + ROOT_PAGE - 1) / ROOT_PAGE}" }, font(mut v, 13.0, ui.FACE_MONO, 0.8))
+        if (s.page + 1) * ROOT_PAGE < s.visible.len() { v.button_box("next", "Next", .Fixed(64.0), .Fixed(32.0), control(mut v, false), .Scenario(.Page(true))) }
+    }
+    v.scroll("roots", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for i in 0..s.lines.len() {
+            let text = fit(mut v, s.lines[i], width - 80.0, ui.Font.sized(13.0, ui.FACE_REGULAR), .Middle)
+            v.text("note$i", text, font(mut v, 13.0, ui.FACE_REGULAR, 0.8))
+        }
+        let first = s.page * ROOT_PAGE
+        let last = std.num.min(first + ROOT_PAGE, s.visible.len())
+        for row in first..last {
+            let ix = s.visible[row]
+            let choice = s.choices[ix]
+            let on = s.selected.contains(choice.id)
+            let label = fit(mut v, choice.label, width - 154.0, ui.Font.sized(14.0, ui.FACE_MONO), .Middle)
+            v.row("root$ix", ui.Box { h: .Fixed(36.0), gap: 12.0, align: .Center }) { mut v =>
+                v.button_box("pick", if on { "Undo" } else { "Select" }, .Fixed(64.0), .Fixed(30.0), control(mut v, on), .Scenario(.Select(ix)))
+                v.text("name", label, font(mut v, 14.0, ui.FACE_MONO, if on { 1.0 } else { 0.8 }))
+            }
+        }
+    }
+    v.row("actions", ui.Box { h: .Fixed(40.0), gap: 12.0, align: .Center }) { mut v =>
+        v.field("why", "Trace a package name or store path (optional)", s.why, ui.FieldSpec { w: .Fixed(380.0), h: .Fixed(34.0), style: input }) { move text => .Scenario(.Why(move text)) }
+        v.space()
+        if s.selected.is_empty() { v.text("hint", "Select a root to preview its effect", font(mut v, 14.0, ui.FACE_REGULAR, 0.8)) }
+        else {
+            if s.selected.len() == MAX_SELECTED { v.text("limit", "Selection limit reached", font(mut v, 13.0, ui.FACE_MEDIUM, 0.9)) }
+            v.button_box("preview", "Preview (${s.selected.len()})", .Fixed(136.0), .Fixed(36.0), control(mut v, true), .Scenario(.Preview))
         }
     }
 }

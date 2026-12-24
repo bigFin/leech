@@ -1,11 +1,13 @@
 """Tests for nix-report with native command and store graph fixtures."""
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -231,6 +233,249 @@ class NixReportTests(unittest.TestCase):
         lines = err.getvalue().splitlines()
         self.assertEqual(len(lines), 80)
         self.assertLessEqual(max(map(len, lines)), 85)
+
+
+class NixSimulationTests(unittest.TestCase):
+    def cli(self, fake, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                patch.object(reporter, 'NixQueries', return_value=reporter.NixQueries(fake)):
+            try:
+                status = reporter.main(args)
+            except SystemExit as error:
+                status = error.code
+        return status, out.getvalue(), err.getvalue()
+
+    def test_union_aliases_shared_cycles_and_retention_chain(self):
+        a, b, live, bridge, shared, overlap, leaf, unrelated = [store(i, name) for i, name in enumerate(
+            ('alpha', 'beta', 'live', 'bridge', 'shared-lib', 'overlapping', 'leaf', 'unrelated'))]
+        fake = FakeNix(f'/a -> {a}\n/a-copy -> {a}\n/b -> {b}\n/keep -> {live}\n', f'{unrelated}\n', {
+            a: metadata(10, overlap, shared), b: metadata(20, overlap, shared),
+            overlap: metadata(30, leaf), leaf: metadata(40, overlap),
+            live: metadata(50, bridge), bridge: metadata(60, shared), shared: metadata(70, bridge),
+            unrelated: metadata(999),
+        })
+        aid = hashlib.sha256(os.fsencode('/a') + b'\0' + os.fsencode(a)).hexdigest()
+        self.assertEqual(reporter.root_id('/a', a), aid)
+        self.assertNotEqual(reporter.root_id('/a-copy', a), aid)
+        self.assertNotEqual(reporter.root_id('/a', b), aid)
+        status, out, err = self.cli(fake, '--json', '--exclude-id', aid, '--why', a)
+        self.assertEqual((status, err), (0, ''))
+        alias_only = json.loads(out)
+        self.assertEqual(alias_only['incremental_nar_bytes'], 0)
+        self.assertEqual(alias_only['why'][0]['retained_by']['root'], '/a-copy')
+        self.assertEqual(alias_only['why'][0]['chain'], [a])
+        self.assertEqual(alias_only['shared_nar_bytes'], 210)  # Includes the bridge via the cycle.
+        fake.commands.clear()
+        args = ('--exclude-id', aid, '--exclude-id', reporter.root_id('/a-copy', a),
+                '--exclude-root', '/a', '--exclude-root', '/b', '--why', 'SHARED-LIB')
+        status, out, err = self.cli(fake, '--json', *args)
+        self.assertEqual((status, err), (0, ''))
+        report = json.loads(out)
+        self.assertEqual(len(report['excluded_roots']), 3)
+        self.assertEqual(report['incremental_nar_bytes'], 100)
+        self.assertEqual(report['shared_nar_bytes'], 130)
+        self.assertEqual([row['path'] for row in report['freed_paths']], [leaf, overlap, b, a])
+        self.assertEqual([row['path'] for row in report['shared_paths']], [shared, bridge])
+        self.assertEqual(report['why'][0]['chain'], [live, bridge, shared])
+        self.assertEqual(report['why'][0]['retained_by']['root'], '/keep')
+        self.assertEqual(report['why'][0]['status'], 'retained')
+        self.assertEqual(fake.commands[0], ['nix-store', '--gc', '--print-roots'])
+        self.assertEqual(fake.commands[2], fake.commands[0])
+        self.assertIn('--recursive', fake.commands[1])
+        self.assertEqual(len(fake.commands), 3)
+        self.assertNotIn(unrelated, fake.commands[1])
+        status, out, err = self.cli(fake, '--all', *args)
+        self.assertEqual((status, err), (0, ''))
+        for fragment in ('Incremental NAR size: 100 B', 'Remaining root: /keep', f'-> {bridge}',
+                         f'-> {shared}', 'keep-derivations', a, leaf):
+            self.assertIn(fragment, out)
+        status, out, err = self.cli(fake, '--why', 'leaf')
+        self.assertEqual((status, err), (0, ''))
+        self.assertIn('leaf: retained', out)
+        self.assertNotIn('Excluded roots', out)
+        status, out, _ = self.cli(fake, '--exclude-root', '/b', '--why', b)
+        self.assertEqual(status, 0)
+        self.assertIn('beta: would be freed', out)
+        status, out, err = self.cli(fake, '--gui', '--exclude-id', aid,
+                                    '--exclude-id', reporter.root_id('/a-copy', a),
+                                    '--exclude-id', reporter.root_id('/b', b), '--why', 'shared-lib')
+        self.assertEqual((status, err), (0, ''))
+        self.assertIn('    -> live\n    -> bridge\n    -> shared-lib\n', out)
+        self.assertNotRegex(out, r'(?m)^@')
+
+    def test_chooser_order_and_protected_root_types(self):
+        path, other, missing = store(1), store(2), store(3)
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp, 'custom')
+            profile.symlink_to('custom-4-link')
+            old, active = f'{profile}-5-link', f'{profile}-4-link'
+            unknown = f'{tmp}/unknown-12-link'
+            root = '/! result with space\u2028and separator'
+            roots = (f'{root} -> {other}\n{old} -> {path}\n{active} -> {path}\n'
+                     f'{unknown} -> {other}\n/proc/321/maps -> {other}\n/proc/321/maps -> {path}\n'
+                     f'{{temp:123}} -> {other}\n/run/current-system -> {path}\n'
+                     f'/nix/var/nix/gcroots/booted-system -> {path}\n/run/runtime -> {path}\n'
+                     f'/nix/var/nix/temproots/123 -> {path}\n{profile} -> {path}\n'
+                     f'/nix/var/nix/profiles/direct-profile -> {path}\n'
+                     f'/ambiguous -> {path}\n/ambiguous -> {other}\n/missing -> {missing}\n')
+            fake = FakeNix(roots, info={path: metadata(42), other: metadata(51)})
+            with patch.dict(os.environ, NIX_STATE_DIR='/nix/var/nix'):
+                status, out, err = self.cli(fake, '--gui')
+                self.assertEqual((status, err), (0, ''))
+                lines = out.splitlines()
+                self.assertEqual(len(lines), 2)
+                self.assertEqual(lines[0], f'@{reporter.root_id(old, path)} old | 42 B NAR closure | {old}')
+                self.assertEqual(lines[1], f'@{reporter.root_id(root, other)} root | 51 B NAR closure | '
+                                 '/! result with space\\u2028and separator')
+                status, out, err = self.cli(fake, '--gui', '--exclude-id', reporter.root_id(old, path))
+                self.assertEqual((status, err), (0, ''))
+                self.assertIn('Incremental NAR size: unavailable.', out)
+                self.assertIn('still retained', out)
+                self.assertNotRegex(out, r'(?m)^@')
+                for alias in (active, str(profile), unknown, '/proc/321/maps', '/run/current-system',
+                              '/nix/var/nix/gcroots/booted-system', '/run/runtime', '/ambiguous',
+                              '/nix/var/nix/temproots/123', '/nix/var/nix/profiles/direct-profile'):
+                    with self.subTest(alias=alias):
+                        status, out, err = self.cli(fake, '--exclude-root', alias, '--exclude-root', old)
+                        self.assertEqual((status, err), (1, ''))
+                        self.assertIn('cannot be excluded', out)
+                        self.assertIn('No estimate', out)
+
+    def test_selection_validation_and_stale_ids_after_target_change(self):
+        a, b = store(1), store(2)
+        fake = FakeNix(f'/root -> {b}\n', info={b: metadata(20)})
+        for args in (('--exclude-id', 'ABC'), ('--exclude-root', 'root'),
+                     ('--gui', '--exclude-root', '/root'), ('--gui', '--why', 'root')):
+            status, out, err = self.cli(fake, *args)
+            self.assertEqual((status, out), (2, ''))
+            self.assertIn('error:', err)
+        self.assertEqual(fake.commands, [])
+        stale_id = reporter.root_id('/root', a)
+        status, out, err = self.cli(fake, '--json', '--exclude-id', stale_id, '--exclude-root', '/root')
+        self.assertEqual((status, err), (1, ''))
+        result = json.loads(out)
+        self.assertIsNone(result['incremental_nar_bytes'])
+        self.assertEqual(result['excluded_roots'], [])
+        self.assertIn('not found', result['rejected'][0])
+        for args in (('--exclude-id', stale_id), ('--exclude-root', '/stale')):
+            status, out, err = self.cli(fake, *args)
+            self.assertEqual((status, err), (1, ''))
+            self.assertIn('refresh', out)
+        status, out, err = self.cli(fake, '--gui', '--exclude-id', stale_id)
+        self.assertEqual((status, err), (0, ''))
+        self.assertIn('No estimate', out)
+        self.assertNotRegex(out, r'(?m)^@')
+        status, out, err = self.cli(fake, '--gui', '--exclude-id', reporter.root_id('/root', b))
+        self.assertEqual((status, err), (0, ''))
+        self.assertIn('Incremental NAR size: 20 B', out)
+
+    def test_profiles_and_persistent_roots_changing_mid_snapshot(self):
+        a, b = store(1), store(2)
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp, 'profile')
+            old = f'{profile}-1-link'
+            profile.symlink_to('profile-2-link')
+            fake = FakeNix(f'{old} -> {a}\n{profile}-2-link -> {b}\n',
+                           info={a: metadata(10), b: metadata(20)})
+
+            def switch(command):
+                result = fake(command)
+                if command[0] == 'nix':
+                    profile.unlink()
+                    profile.symlink_to('profile-1-link')
+                return result
+
+            status, out, err = self.cli(switch, '--json', '--exclude-root', old)
+            self.assertEqual((status, err), (1, ''))
+            report = json.loads(out)
+            self.assertTrue(report['snapshot_changed'])
+            self.assertIsNone(report['incremental_nar_bytes'])
+            self.assertEqual(report['freed_paths'], [])
+            self.assertIn('Refresh', ' '.join(report['warnings']))
+            status, out, err = self.cli(fake, '--exclude-root', old)
+            self.assertEqual((status, err), (1, ''))
+            self.assertIn('is active', out)
+
+        fake.roots = f'/root -> {a}\n'
+
+        def retarget(command):
+            result = fake(command)
+            if command[0] == 'nix':
+                fake.roots = f'/root -> {b}\n'
+            return result
+
+        status, out, err = self.cli(retarget, '--gui')
+        self.assertEqual((status, err), (0, ''))
+        self.assertIn('changed', out)
+        self.assertNotRegex(out, r'(?m)^@')
+
+    def test_transient_changes_are_kept_and_missing_metadata_fails_closed(self):
+        a, b, c = store(1), store(2), store(3)
+        fake = FakeNix(f'/a -> {a}\n/proc/1/exe -> {b}\n', info={a: metadata(10, b), b: metadata(20)})
+
+        def churn(command):
+            result = fake(command)
+            if command[0] == 'nix':
+                fake.roots = f'/a -> {a}\n/proc/2/exe -> {b}\n{{temp:3}} -> {c}\n'
+            return result
+
+        status, out, err = self.cli(churn, '--json', '--exclude-root', '/a', '--why', b)
+        self.assertEqual((status, err), (0, ''))
+        report = json.loads(out)
+        self.assertFalse(report['snapshot_changed'])
+        self.assertEqual(report['missing_paths'], [c])
+        self.assertIsNone(report['incremental_nar_bytes'])
+        self.assertEqual(report['freed_paths'], [])
+        self.assertEqual(report['why'][0]['retained_by']['root'], '/proc/2/exe')
+        self.assertEqual(report['why'][0]['chain'], [b])
+        self.assertTrue(report['why'][0]['retained_by']['observed_at_snapshot_end'])
+        fake.roots = f'/a -> {a}\n/proc/1/exe -> {b}\n'
+
+        def disappear(command):
+            result = fake(command)
+            if command[0] == 'nix':
+                fake.roots = f'/a -> {a}\n'
+            return result
+
+        status, out, err = self.cli(disappear, '--json', '--exclude-root', '/a', '--why', b)
+        self.assertEqual((status, err), (0, ''))
+        report = json.loads(out)
+        self.assertEqual(report['incremental_nar_bytes'], 10)
+        self.assertEqual(report['why'][0]['retained_by']['root'], '/proc/1/exe')
+        self.assertFalse(report['why'][0]['retained_by']['observed_at_snapshot_end'])
+        fake.roots = f'/a -> {a}\n/proc/2/exe -> {b}\n{{temp:3}} -> {c}\n'
+        fake.info[c] = metadata(30, a)
+        status, out, _ = self.cli(fake, '--json', '--exclude-root', '/a')
+        self.assertEqual(status, 0)
+        report = json.loads(out)
+        self.assertEqual(report['missing_paths'], [])
+        self.assertEqual(report['incremental_nar_bytes'], 0)
+        self.assertEqual(report['shared_nar_bytes'], 30)
+
+    def test_chooser_caps_lines_and_utf8_bytes_and_preview_never_lists_rows(self):
+        path = store(1)
+        for stem in ('x', '🌿' * 120):
+            with self.subTest(width=len(stem)):
+                aliases = [f'/{stem}-{i}' for i in range(5500)]
+                fake = FakeNix(''.join(f'{alias} -> {path}\n' for alias in aliases), info={path: metadata(1)})
+                status, out, err = self.cli(fake, '--gui')
+                self.assertEqual((status, err), (0, ''))
+                lines = out.splitlines()
+                self.assertLessEqual(len(lines), 5000)
+                self.assertLessEqual(len(out.encode('utf-8')), 850_000)
+                self.assertTrue(lines[-1].startswith('More roots'))
+                self.assertTrue(all(re.match(r'^@[0-9a-f]{64} ', row) for row in lines[:-1]))
+                if stem == 'x':
+                    self.assertEqual(len(lines), 5000)
+                else:
+                    self.assertGreater(len(out.encode('utf-8')), 849_000)
+                options = [arg for row in lines[:150] for arg in ('--exclude-id', row.split()[0][1:])]
+                status, out, err = self.cli(fake, '--gui', *options)
+                self.assertEqual((status, err), (0, ''))
+                self.assertNotRegex(out, r'(?m)^@')
+                self.assertLessEqual(len(out.splitlines()), 80)
+                self.assertIn('Incremental NAR size: 0 B', out)
 
 
 if __name__ == '__main__':

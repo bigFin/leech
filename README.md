@@ -46,6 +46,20 @@ nix run .#report -- --json
 
 A closure includes its dependencies, so adding closure sizes counts shared paths repeatedly. The report uses Nix archive (NAR) sizes. Actual disk space freed depends on filesystem allocation, compression, and hard links. A generation can be old and still be needed for rollback or kept alive by other roots. Reports may include local paths; review them before sharing.
 
+### What if I removed a Nix root?
+
+Open **Nix store → What if?** and select old generations or persistent root links. Search and page through the list without losing your selection. **Selected** shows just your choices. Optionally enter a package name or store path, then select **Preview**. Use **Edit selection** to compare another combination. Refresh clears the selection.
+
+The preview counts each path once and subtracts everything reachable from remaining roots. Another link to the same target can keep an entire closure alive. The result estimates newly unrooted NAR bytes, separate from garbage already eligible for collection. Nix retention settings and processes can affect actual collection. The preview never modifies the store. It skips active and unverified generations and rejects stale selections.
+
+For the full list of paths, repeat `--exclude-root` with the exact aliases from your report. Replace these example generation numbers with your own:
+
+```sh
+nix run .#report -- --exclude-root /nix/var/nix/profiles/system-10-link \
+  --exclude-root /nix/var/nix/profiles/system-11-link --why bash --all
+nix run .#report -- --why bash --json
+```
+
 ## Windows preview
 
 Use Windows 10 or 11 on a processor that supports x86-64-v3; AVX2 alone is not sufficient. Extract the Windows zip from [Releases](https://github.com/cyriltovena/leech/releases). Open **Leech.exe** to scan your user profile. The preview is unsigned. If Windows reports a missing VCRUNTIME140.dll, install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe). You can also drag a folder onto the executable or use PowerShell.
