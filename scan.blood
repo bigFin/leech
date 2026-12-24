@@ -104,7 +104,7 @@ priv fn entry_at(raw: [u8], at: u64) -> Entry {
 pub const NONE: u32 = 0xFFFF_FFFF
 
 /// A folder to list.
-priv struct Work { id: u32, path: std.bytes.Bytes, identity: FolderId = FolderId {} }
+priv struct Work { id: u32, path: std.bytes.Bytes, identity: FolderId = FolderId {}, cleanup: u8 = CLEANUP_NORMAL }
 
 /// One listed folder. Its own entries are `kids[kids_at..kids_end]` and `links[links_at..links_end]`.
 @derive(Copy) priv struct Listed {
@@ -122,6 +122,7 @@ priv struct Work { id: u32, path: std.bytes.Bytes, identity: FolderId = FolderId
     links_end: u32 = 0
     denied: bool = false
     skipped: bool = false
+    cleanup: u8 = CLEANUP_NORMAL
 }
 
 /// A subfolder, or a file large enough for a node.
@@ -143,6 +144,7 @@ pub struct Scan {
     priv next_id: std.sync.Atomic<u32>
     priv idle: std.sync.Atomic<u32>
     priv stop: std.sync.Atomic<bool>
+    priv linux_roots: Vec<str> = []
 }
 
 pub fn Scan.new() -> Scan {
@@ -161,15 +163,75 @@ pub fn Scan.close(move s: Scan) {
 
 pub fn Scan.cancel(s: Scan) { s.stop.store(true, .Release) }
 
+/// Also inspect manager directories configured in the caller's environment.
+pub fn Scan.linux_environment(mut s: Scan) needs { std.sys.Env, std.os.Libc } {
+    if std.os.linux() { s.linux_roots = linux_extra_roots() }
+}
+
 /// Lists everything below `root` and returns when all of it is in the channel.
 pub fn Scan.run(s: Scan, root: str) needs { std.tasks.Tasks, std.os.Libc, Folder } {
+    let actual = root.clone()
+    let cleanup = CLEANUP_NORMAL
+    if std.os.linux() {
+        // The selected path can contain a symlink in a parent component or '..'. Use the
+        // opened directory's path to recognize managed data even through those aliases.
+        if canonical_linux_path(root, false) is .Some(resolved) {
+            actual = move resolved
+            cleanup = linux_cleanup_start(actual, s.linux_roots)
+            if cleanup == CLEANUP_NORMAL { cleanup = linux_cleanup_start(std.path.normalize(root), s.linux_roots) }
+        } else {
+            // A scan can still show sizes when procfs is unavailable, but no Trash offers.
+            cleanup = linux_cleanup_start(std.path.normalize(root), s.linux_roots)
+            if cleanup == CLEANUP_NORMAL { cleanup = CLEANUP_PROTECTED }
+        }
+    }
     s.open.store(1, .Release)
-    let path = std.bytes.Bytes.with_capacity(root.len())
-    path.push_str(root)
-    let _ = s.todo.send(Work { id: 0, path })
+    let path = std.bytes.Bytes.with_capacity(actual.len())
+    path.push_str(actual)
+    let _ = s.todo.send(Work { id: 0, path, cleanup })
     let n = std.num.clamp(std.os.cpu_count(), 2, MAX_WORKERS)
     std.tasks.parallel_for(n, |_: u64| -> () { list_all(s) })
     s.found.close()
+}
+
+priv fn canonical_linux_path(path: str, follow_final: bool) -> Option<str> needs { std.os.Libc } {
+    try {
+        let dir = std.os.DirFd.open_path_bytes(path, follow_final)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let proc = std.os.DirFd.open_dir("/proc/self/fd")?
+        defer std.os.DirFd.close_quiet(move proc)
+        let raw = std.bytes.Bytes.zeroed(4096)
+        let n = { let into: [u8] = raw.slice_mut(0, 4096); proc.borrow_dir().readlinkat("${dir.raw_fd()}", mut into)? }
+        if n == 4096 { return .None }
+        let resolved = std.text.from_utf8_slice(raw.view_range(0, n))?
+        if !resolved.starts_with("/") || resolved.ends_with(" (deleted)") { .None } else { .Some(resolved) }
+    } catch { std.os.Errno { .. } => .None, std.Malformed { .. } => .None }
+}
+
+priv fn linux_extra_roots() -> Vec<str> needs { std.sys.Env, std.os.Libc } {
+    let extra: Vec<str> = []
+    let cargo = std.sys.Env.var_non_empty("CARGO_HOME") ?? ""
+    let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? ""
+    let cache = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? ""
+    if cargo != "" {
+        add_linux_root(mut extra, "$cargo/registry")
+        add_linux_root(mut extra, "$cargo/git")
+    }
+    if data.starts_with("/") { add_linux_root(mut extra, "$data/flatpak") }
+    if cache.starts_with("/") { add_linux_root(mut extra, "$cache/flatpak") }
+    for name in ["FLATPAK_USER_DIR", "FLATPAK_SYSTEM_DIR"] {
+        let path = std.sys.Env.var_non_empty(name) ?? ""
+        if path.starts_with("/") { add_linux_root(mut extra, path) }
+    }
+    extra
+}
+
+priv fn add_linux_root(mut roots: Vec<str>, path: str) needs { std.os.Libc } {
+    let lexical = std.path.normalize(path)
+    if lexical.starts_with("/") && lexical != "/" && !roots.contains(lexical) { roots.push(lexical) }
+    if canonical_linux_path(path, true) is .Some(real) {
+        if real != "/" && !roots.contains(real) { roots.push(real) }
+    }
 }
 
 /// Waits for the next batch. Nothing once the scan is over.
@@ -230,7 +292,7 @@ priv fn Scan.send(s: Scan, mut out: Batch) {
 
 /// Lists one folder into `out` and puts its subfolders on `mine`.
 priv fn Scan.list(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder } {
-    let me = Listed { id: job.id, identity: job.identity, loose: 0, files: 0, newest: 0, marks: 0, kids_at: out.kids.len().to_u32(), links_at: out.links.len().to_u32() }
+    let me = Listed { id: job.id, cleanup: job.cleanup, identity: job.identity, loose: 0, files: 0, newest: 0, marks: 0, kids_at: out.kids.len().to_u32(), links_at: out.links.len().to_u32() }
     if std.os.target_os() == 2 {
         s.list_windows(job, mut me, mut mine, mut out)
     } else {
@@ -319,7 +381,7 @@ priv fn linux_entry(dir: std.os.DirFd, dev: u64, buf: std.bytes.Bytes, raw: std.
 priv fn seconds(time: i64) -> u32 { std.num.clamp(time, 0, 0xFFFF_FFFF).to_u32() }
 
 priv fn Scan.add_entry(s: Scan, job: Work, dir: std.os.DirFd, e: Entry, name: [u8], mut mine: Vec<Work>, mut out: Batch, mut me: Listed) needs { std.os.Libc } {
-    let mark = mark_of(name, e.regular)
+    let mark = if job.cleanup == CLEANUP_NORMAL { mark_of(name, e.regular) } else { 0 }
     if mark != CACHE_TAG || (e.regular && (e.flags & DATALESS) == 0 && valid_cache_tag(dir, e.ino)) {
         me.marks = me.marks | mark
     }
@@ -336,7 +398,9 @@ priv fn Scan.add_entry(s: Scan, job: Work, dir: std.os.DirFd, e: Entry, name: [u
         if path.byte(path.len() - 1) != '/' { path.push_byte('/') }
         path.push_bytes(name)
         let identity = FolderId { device: e.device, ino: e.ino, seconds: e.modified, nanos: e.nanos }
-        mine.push(Work { id, path, identity })
+        let cleanup = if job.cleanup != CLEANUP_NORMAL { CLEANUP_NESTED }
+            else if std.os.linux() { linux_cleanup(path.view_of(), s.linux_roots) } else { CLEANUP_NORMAL }
+        mine.push(Work { id, path, identity, cleanup })
         return
     }
     me.files += 1

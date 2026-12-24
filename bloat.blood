@@ -89,6 +89,51 @@ priv fn same(raw: [u8], want: str) -> bool {
     true
 }
 
+// A Linux manager owns these trees. Measure a cache or installation as a whole, never offer
+// its contents to the generic folder rules. Protected state is not a cleanup suggestion.
+priv const CLEANUP_NORMAL: u8 = 0
+priv const CLEANUP_MANAGED: u8 = 1
+priv const CLEANUP_PROTECTED: u8 = 2
+priv const CLEANUP_NESTED: u8 = 3
+
+priv fn path_suffix(path: [u8], suffix: str) -> bool {
+    path.len >= suffix.len() && same(path[path.len - suffix.len()..path.len], suffix)
+}
+
+/// Match a complete directory path, not a name like 'store' in an unrelated project.
+priv fn linux_cleanup(path: [u8], extra: Vec<str>) -> u8 {
+    if path_suffix(path, "/.cargo/registry") || path_suffix(path, "/.cargo/git") ||
+        path_suffix(path, "/.local/share/flatpak") || path_suffix(path, "/.cache/flatpak") {
+        return CLEANUP_MANAGED
+    }
+    if path_suffix(path, "/.var/app") || path_suffix(path, "/.cargo/bin") { return CLEANUP_PROTECTED }
+    if path.len >= 5 && same(path[0..5], "/var/") {
+        let sub = path[5..path.len]
+        for root in ["lib/flatpak", "cache/flatpak", "cache/apt", "cache/pacman/pkg", "cache/dnf", "cache/libdnf5", "cache/zypp/packages", "cache/PackageKit", "cache/xbps", "cache/apk"] {
+            if same(sub, root) { return CLEANUP_MANAGED }
+        }
+        for root in ["lib/dpkg", "lib/apt", "lib/pacman", "lib/rpm", "lib/dnf", "lib/libdnf5", "lib/zypp", "lib/PackageKit"] {
+            if same(sub, root) { return CLEANUP_PROTECTED }
+        }
+    }
+    if same(path, "/nix/store") { return CLEANUP_MANAGED }
+    if same(path, "/nix/var/nix") { return CLEANUP_PROTECTED }
+    for root in extra { if same(path, root) { return CLEANUP_MANAGED } }
+    CLEANUP_NORMAL
+}
+
+/// A scan may start below a manager root. Preserve its boundary even without those ancestors.
+priv fn linux_cleanup_start(path: [u8], extra: Vec<str>) -> u8 {
+    let end = path.len
+    while end > 1 {
+        let kind = linux_cleanup(path[0..end], extra)
+        if kind != CLEANUP_NORMAL { return kind }
+        let .Some(slash) = std.bytes.rfind_byte(path[0..end], '/') else { break }
+        end = slash
+    }
+    CLEANUP_NORMAL
+}
+
 /// The bloat rule for the folder `name` in `parent` in `grand`. `own` and `beside` are the markers
 /// in the folder and next to it. `project` is false inside hidden folders, `Library` and app
 /// bundles, where a `node_modules` belongs to an installed program and cannot be built again.
