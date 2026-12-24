@@ -128,6 +128,7 @@
                 pkgs.pkg-config
                 (lib.getBin pkgs.glib)
                 pkgs.xdg-utils
+                pkgs.zenity
               ];
               buildInputs = desktopLibraries;
 

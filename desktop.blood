@@ -1,0 +1,130 @@
+/// Linux desktop integration. All I/O runs on the desktop worker.
+namespace leech
+
+pub struct Mount { id: u64, path: str }
+
+pub enum Navigation {
+    Cancelled,
+    Unavailable(str),
+    Ready { path: str, space: Space, whole: bool, now: u32 },
+}
+
+/// Lists the mount points visible to this process, not the host's fstab or all attached devices.
+fn linux_mounts() -> Vec<Mount> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/self/mountinfo") ?? []
+    parse_mounts(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+fn parse_mounts(info: str) -> Vec<Mount> {
+    let mounts: Vec<Mount> = []
+    let seen: Set<str> = Set.new()
+    let lines = info.lines()
+    // Show only one entry for a path if a newer mount covers an older one.
+    for i in 0..lines.len() {
+        let fields = lines[lines.len() - 1 - i].split(" ")
+        if fields.len() < 10 { continue }
+        let id = std.num.parse_u64(fields[0]) ?? 0
+        if id == 0 { continue }
+        let path = mount_path(fields[4])
+        if !mount_visible(path) || !seen.insert(path.clone()) { continue }
+        mounts.push(Mount { id, path: move path })
+    }
+    mounts.sort_by { a, b => a.path.cmp(b.path) }
+    mounts
+}
+
+fn mount_path(encoded: str) -> str {
+    // Decode backslashes last: a literal backslash followed by digits is not another escape.
+    encoded.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+}
+
+fn mount_visible(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("�") { return false }
+    for system in ["/dev", "/proc", "/sys", "/run"] {
+        if path == system || path.starts_with("$system/") { return path == "/run/media" || path.starts_with("/run/media/") }
+    }
+    true
+}
+
+/// Validate before replacing the scan. The scanner does not follow directory symlinks, so use
+/// the kernel's resolved directory path, including when the user picks a symlink to a folder.
+fn linux_location(path: str, expected: Option<u64>) -> Navigation needs { std.os.Libc, std.sys.Fs, std.sys.Clock, Volume } {
+    if !path.starts_with("/") || path.contains("�") { return .Unavailable("Choose a local folder with a valid path.") }
+    try {
+        let dir = std.os.DirFd.open_path_bytes(path, true)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let fd = dir.raw_fd()
+        let resolved = std.sys.Fs.read_link("/proc/self/fd/$fd")?
+        if !resolved.starts_with("/") || resolved.contains("�") || !(std.sys.Fs.exists(resolved) ?? false) {
+            return .Unavailable("Could not resolve the selected folder.")
+        }
+        if expected is .Some(id) {
+            // An unplugged volume can leave a perfectly valid but unrelated directory behind.
+            let fdinfo = std.sys.Fs.read_text("/proc/self/fdinfo/$fd")?
+            if mount_id(fdinfo) != id { return .Unavailable("That volume is no longer mounted. Open Volumes to refresh.") }
+        }
+        let whole = resolved == "/"
+        for mount in linux_mounts() { if mount.path == resolved { whole = true; break } }
+        .Ready { path: resolved.clone(), space: space_of(resolved), whole, now: seconds_now() }
+    } catch {
+        std.os.Errno { .. } => .Unavailable("The selected folder is not available or cannot be read."),
+        std.sys.IoError { .. } => .Unavailable("Could not resolve the selected folder."),
+        std.Malformed { .. } => .Unavailable("Could not verify the mounted volume."),
+    }
+}
+
+fn mount_id(fdinfo: str) -> u64 {
+    for line in fdinfo.lines() {
+        if line.starts_with("mnt_id:") { return std.num.parse_u64(line[7..line.len()].trim()) ?? 0 }
+    }
+    0
+}
+
+fn choose_linux_folder(start: str, closing: std.sync.Atomic<bool>) -> Navigation needs { std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Clock, Volume } {
+    if closing.load(.Acquire) { return .Cancelled }
+    let cmd = std.sys.command("zenity")
+    std.sys.arg(mut cmd, "--file-selection")
+    std.sys.arg(mut cmd, "--directory")
+    std.sys.arg(mut cmd, "--title=Choose a folder to scan")
+    std.sys.arg(mut cmd, if start.ends_with("/") { "--filename=$start" } else { "--filename=$start/" })
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        loop {
+            if closing.load(.Acquire) { child.abort(); return .Cancelled }
+            let status = try { child.wait_within(100_000_000)? } catch {
+                std.sys.IoError { .. } => { child.abort(); return .Unavailable("The folder picker could not finish.") }
+            }
+            if status.is_some() { break }
+        }
+        let out = child.close()?
+        if out.status is .Code { code: 0 } { return linux_location(picker_path(out.stdout), .None) }
+        if out.status is .Code { code: 1 } && out.stderr.trim().is_empty() { return .Cancelled }
+        .Unavailable("The folder picker could not open a folder.")
+    } catch { std.sys.IoError { .. } => .Unavailable("Could not start the folder picker. Check that Zenity is installed.") }
+}
+
+fn picker_path(out: str) -> str {
+    // Zenity prints one trailing newline. Do not strip whitespace belonging to the path.
+    if out.ends_with("\n") { out[0..out.len() - 1].clone() } else { out.clone() }
+}
+
+fn linux_reveal(path: str) needs { std.sys.Process } {
+    if !path.starts_with("/") { return }
+    if !path.contains("�") {
+        let items = reveal_items(path)
+        if run_tool("gdbus", ["call", "--session", "--timeout=3", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems", items, "''"]) == "" { return }
+    }
+    // The file manager may not implement FileManager1. Never open the item itself.
+    let parent = std.path.parent(path) ?? "/"
+    if parent.contains("�") { return }
+    let dir = if parent.ends_with("/") { parent.clone() } else { "$parent/" }
+    let _ = run_tool("xdg-open", [dir])
+}
+
+fn reveal_items(path: str) -> str {
+    let uri = "file://"
+    std.enc.push_percent(mut uri, path, .Path)
+    // A URI path permits apostrophes; the GVariant single-quoted string does not.
+    "['${uri.replace("'", "%27")}']"
+}
