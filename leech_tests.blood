@@ -622,7 +622,7 @@ test "the compact window keeps search and both map buttons accessible" {
 
 test "category fill follows relative size even when rows change order" {
     let a = App { place: "/x", disk: Disk.new("/x", 0) }
-    a.flow.enabled = true
+    a.liquid = true
     let node = Kind.Node.ix()
     let rust = Kind.Rust.ix()
     a.disk.sums[node] = Sum { count: 1, bytes: 400 }
@@ -645,7 +645,7 @@ test "category fill follows relative size even when rows change order" {
 test "category hover stirs one bar and preserves click filtering" {
     let a = with_item(.Node)
     a.picked = .None
-    a.flow.enabled = true
+    a.liquid = true
     a.resize(1440.0, 900.0)
     for _ in 0..200u64 { let _ = a.advance(0.016) }
     let scene = ui.Scene.open<Msg>(2048, a.w, a.h)

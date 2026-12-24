@@ -2,7 +2,7 @@ Package {
     name: "leech"
     entry: "leech.main"
     ffi: Ffi {
-        symbols: ["blood_mac_register_material", "leech_set_dock_icon", "getattrlistbulk", "statfs", "GetFileAttributesW", "CreateFileW", "GetFileInformationByHandleEx", "CloseHandle", "FindFirstFileW", "FindNextFileW", "FindClose", "GetLastError", "GetDiskFreeSpaceExW"]
+        symbols: ["blood_mac_register_material", "blood_linux_register_material", "leech_set_dock_icon", "getattrlistbulk", "statfs", "GetFileAttributesW", "CreateFileW", "GetFileInformationByHandleEx", "CloseHandle", "FindFirstFileW", "FindNextFileW", "FindClose", "GetLastError", "GetDiskFreeSpaceExW"]
         macos: Link { c_sources: ["packaging/dock.m"], c_flags: ["-std=c23", "-fobjc-arc"], frameworks: ["AppKit"] }
     }
     toolchain: "0.0.22"
