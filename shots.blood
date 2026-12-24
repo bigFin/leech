@@ -11,9 +11,10 @@ priv struct Late { at: u64, batch: leech.Batch }
 
 /// `args` is FROM and TO in seconds, how much faster than real time the scan plays, and how many
 /// frames to move on for each one that is written.
-pub fn run(move app: leech.App, args: [str]) -> u8 needs { ui.WindowHost, leech.Skin, std.sys.Stdio, std.os.Libc, leech.Folder, std.tasks.Tasks } {
+pub fn run(move app: leech.App, args: [str]) -> u8 needs { std.sys.Env, ui.WindowHost, leech.Skin, std.sys.Stdio, std.os.Libc, leech.Folder, std.tasks.Tasks } {
     if args.len < 2 { std.sys.Stdio.eprintln("usage: leech ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]"); return 2 }
     let scan = leech.Scan.new()
+    scan.linux_environment()
     defer (move scan).close()
     let root = app.disk.root.clone()
     let tape: Vec<Late> = []

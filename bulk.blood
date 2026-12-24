@@ -18,7 +18,9 @@ fn Disk.can_trash(d: Disk, node: u32) -> bool {
     if std.os.target_os() == 2 { return false }
     let .Some(ix) = d.item_at(node) else { return false }
     let it = d.items[ix]
-    node != 0 && it.matched && it.kind.drains() && d.is_dir(node) && d.bloat(node) > 0
+    let folder = d.nodes[node.to_u64()]
+    node != 0 && it.matched && !it.inspect_only && it.kind.drains() && !folder.contains_managed &&
+        folder.role != MANAGED_DATA && !folder.incomplete && folder.dir && d.bloat(node) > 0
 }
 
 fn App.bulk_size(a: App) -> u64 {

@@ -159,9 +159,10 @@ fn run_tool(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
 }
 
 /// `leech ROOT --time` prints how long a scan takes, without a window.
-fn time_scan(root: str, now: u32) -> u8 needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Stdio } {
+fn time_scan(root: str, now: u32) -> u8 needs { std.sys.Env, std.tasks.Tasks, std.os.Libc, Folder, std.sys.Stdio } {
     let d = Disk.new(root, now)
     let scan = Scan.new()
+    scan.linux_environment()
     defer (move scan).close()
     let start = std.perf.now_ns()
     scope {
@@ -181,7 +182,7 @@ fn time_scan(root: str, now: u32) -> u8 needs { std.tasks.Tasks, std.os.Libc, Fo
 }
 
 /// Shows the window and keeps reading the disk until the user closes it.
-fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> u8 needs { std.sys.Fs, ui.WindowHost, Skin, std.tasks.Tasks, std.os.Libc, Folder } {
+fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> u8 needs { std.sys.Env, std.sys.Fs, ui.WindowHost, Skin, std.tasks.Tasks, std.os.Libc, Folder } {
     let (w, h) = (1440.0f32, 900.0f32)
     let sh = ui.Window.open(w, h, "Leech", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 900.0, min_h_pt: 640.0 })
     if !sh.is_open() { return 2 }
@@ -198,8 +199,9 @@ fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<
 }
 
 /// One scan and the time until the next one. True when the user asks for another.
-fn session(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> bool needs { std.sys.Fs, ui.WindowHost, std.tasks.Tasks, std.os.Libc, Folder } {
+fn session(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> bool needs { std.sys.Env, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, std.os.Libc, Folder } {
     let scan = Scan.new()
+    scan.linux_environment()
     defer (move scan).close()
     let root = app.disk.root.clone()
     let again = false

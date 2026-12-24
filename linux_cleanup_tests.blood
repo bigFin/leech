@@ -1,0 +1,123 @@
+namespace leech
+
+test "Linux cleanup roots distinguish managed downloads from protected state and unrelated paths" {
+    for path in ["/nix/store", "/var/lib/flatpak", "/var/cache/apt", "/var/cache/pacman/pkg", "/var/cache/dnf", "/var/cache/libdnf5", "/var/cache/zypp/packages"] {
+        assert linux_cleanup(path, []) == CLEANUP_MANAGED
+        assert linux_cleanup("$path/child", []) == CLEANUP_NORMAL
+        assert linux_cleanup_start("$path/child/GPUCache", []) == CLEANUP_MANAGED
+    }
+    for path in ["/nix/var/nix", "/var/lib/dpkg", "/home/user/.var/app", "/home/user/.cargo/bin"] {
+        assert linux_cleanup_start("$path/child/GPUCache", []) == CLEANUP_PROTECTED
+    }
+    for path in ["/nix/stores", "/var/cache/apt-backup", "/work/nix/store", "/work/var/lib/flatpak", "/work/flatpak", "/work/registry"] {
+        assert linux_cleanup_start(path, []) == CLEANUP_NORMAL
+    }
+    assert linux_cleanup_start("/data/cargo/registry/src", ["/data/cargo/registry"]) == CLEANUP_MANAGED
+    assert linux_cleanup_start("/data/cargo/registry-old", ["/data/cargo/registry"]) == CLEANUP_NORMAL
+}
+
+test "Linux scan measures managed folders once and never queues single or bulk cleanup" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-linux")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let files = [".cargo/registry/src/pkg/GPUCache/data", ".cargo/git/db/repo/objects/data",
+            ".cache/container/.local/share/flatpak/app/pkg/CacheStorage/data", ".var/app/pkg/.cache/keep/data",
+            "app/node_modules/pkg/data"]
+        for path in files { put("$root/$path")? }
+        std.sys.Fs.write("$root/.cargo/git/db/repo/HEAD", [1])?
+        std.sys.Fs.make_dir_all("$root/.cargo/git/db/repo/refs")?
+        std.sys.Fs.write("$root/app/package.json", [123, 125])?
+        let a = App { disk: read_disk(root), place: root.clone() }
+        let managed: Vec<u32> = []
+        let ordinary = NONE
+        let matched: u64 = 0
+        assert a.disk.items.len() == 4
+        for it in a.disk.items {
+            matched += a.disk.bytes(it.node)
+            if it.inspect_only {
+                assert it.kind == .Packages && !a.disk.can_trash(it.node)
+                let path = a.disk.below(it.node)
+                assert path == "/.cargo/registry" || path == "/.cargo/git" || path == "/.cache/container/.local/share/flatpak"
+                managed.push(it.node)
+            } else {
+                assert it.kind == .Node && a.disk.can_trash(it.node)
+                ordinary = it.node
+            }
+        }
+        assert managed.len() == 3 && ordinary != NONE && matched == a.disk.bloat(0)
+        for node in managed {
+            a.act(.Pick(node))
+            a.act(.Drain)
+            assert a.picked == Option.Some(node) && !a.armed && a.jobs.is_empty()
+            a.picked = .None
+            a.act(.ToggleFolder(node))
+            assert a.bulk.nodes.is_empty()
+        }
+        // Revalidate the entire batch before moving even its eligible sibling.
+        a.bulk.nodes = [ordinary, managed[0]]
+        a.bulk.review = true
+        a.act(.MoveBulk)
+        assert a.jobs.is_empty() && !a.busy && a.bulk.nodes.is_empty()
+        a.act(.ToggleFolder(ordinary))
+        a.act(.ReviewBulk)
+        a.act(.MoveBulk)
+        assert a.jobs.len() == 1
+        assert if a.jobs[0] is .Trash { node, .. } { node == ordinary } else { false }
+    }
+}
+
+test "Linux scans opened inside managed data or through a parent symlink remain inspection only" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-linux")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/.cargo/registry/src/GPUCache/data")?
+        assert run_tool("ln", ["-s", "$root/.cargo/registry", "$root/alias"]) == ""
+        for start in ["$root/.cargo/registry", "$root/.cargo/registry/src/", "$root/alias/src"] {
+            let d = read_disk(start)
+            assert d.denied == 0 && d.items.len() == 1 && d.items[0].node == 0 && d.items[0].inspect_only
+            assert d.bytes(0) >= FILE && d.bloat(0) == d.bytes(0) && !d.can_trash(0)
+            d.measure(Filters { query: "src" }, 0)
+            assert (d.bloat(0) > 0) == start.contains("src")
+        }
+        put("$root/.var/app/pkg/GPUCache/data")?
+        let protected = read_disk("$root/.var/app/pkg")
+        assert protected.bytes(0) >= FILE && protected.items.is_empty() && protected.bloat(0) == 0
+    }
+}
+
+test "Linux configured manager roots protect their canonical paths without matching similar names" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-linux")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/physical-cargo/registry/pkg/GPUCache/data")?
+        put("$root/custom-data/flatpak/app/CacheStorage/data")?
+        put("$root/physical-cargo/registry-old/GPUCache/data")?
+        assert run_tool("ln", ["-s", "$root/physical-cargo", "$root/cargo-home"]) == ""
+        let scan = Scan.new()
+        defer (move scan).close()
+        let env = std.sys.EnvMap.from([("CARGO_HOME", "$root/cargo-home"), ("XDG_DATA_HOME", "$root/custom-data")])?
+        provide { std.sys.Env.Fixed(move env) } { scan.linux_environment() }
+        let d = Disk.new(root, 0)
+        scope {
+            let reader = fork { scan.run(root) }
+            while scan.next() is .Some(b) { d.merge(move b) }
+            reader.join_ok()
+        }
+        d.finish()
+        assert d.items.len() == 3
+        for it in d.items {
+            let path = d.below(it.node)
+            if path == "/physical-cargo/registry-old/GPUCache" { assert !it.inspect_only && d.can_trash(it.node) }
+            else {
+                assert path == "/physical-cargo/registry" || path == "/custom-data/flatpak"
+                assert it.inspect_only && !d.can_trash(it.node)
+            }
+        }
+    }
+}

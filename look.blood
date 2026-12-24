@@ -597,7 +597,7 @@ priv fn largest(a: App, d: Disk, mut v: ui.View<Msg>, w: f32) {
                     v.on_click(if can && !a.bulk.nodes.is_empty() { .ToggleFolder(it.node) } else { .Pick(it.node) })
                     v.col("summary", ui.Box { w: .Fixed(room - 83.0) }) { mut v =>
                         let name = fit(mut v, title(d, it), room - 84.0, ui.Font.sized(12.5, ui.FACE_MEDIUM), .Middle)
-                        let status = if it.kind == .Tree && a.reviews.get_view(it.node) is .Some(r) { r.verdict.clone() } else { "${it.kind.label()}  ·  ${age_text(it.age_days(d.now))}" }
+                        let status = if it.inspect_only { "Managed · review only" } else if it.kind == .Tree && a.reviews.get_view(it.node) is .Some(r) { r.verdict.clone() } else { "${it.kind.label()}  ·  ${age_text(it.age_days(d.now))}" }
                         let detail = fit(mut v, status, room - 84.0, ui.Font.sized(11.0, ui.FACE_REGULAR), .Middle)
                         v.text("name", name, font(mut v, 12.5, ui.FACE_MEDIUM, 0.96))
                         v.text("own", detail, font(mut v, 11.0, ui.FACE_REGULAR, 0.64))
@@ -643,7 +643,7 @@ priv fn card(a: App, d: Disk, node: u32, mut v: ui.View<Msg>, w: f32) {
         }
         if item is .Some(it) {
             if !a.reading && it.kind != .Tree { v.text("age", "Last change ${age_text(it.age_days(d.now))}", font(mut v, 12.5, ui.FACE_REGULAR, 0.72)) }
-            v.text("back", if it.kind == .Tree { "Review only · no files will move" } else if d.bloat(node) == 0 { "Outside the current filters" } else { it.kind.remedy() }, font(mut v, 12.5, ui.FACE_REGULAR, 0.72))
+            v.text("back", if it.inspect_only { "Use the package manager for cleanup" } else if it.kind == .Tree { "Review only · no files will move" } else if d.bloat(node) == 0 { "Outside the current filters" } else { it.kind.remedy() }, font(mut v, 12.5, ui.FACE_REGULAR, 0.72))
         } else { v.text("back", "Leech cannot tell if you need it", font(mut v, 12.5, ui.FACE_REGULAR, 0.72)) }
         v.spacer("gap", .Fill, .Fixed(if a.h < 695.0 { 6.0 } else { 12.0 }))
         if a.note != "" { v.text("note", a.note, font(mut v, 12.0, ui.FACE_MEDIUM, 0.9)); v.spacer("ng", .Fill, .Fixed(8.0)) }

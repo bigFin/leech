@@ -18,6 +18,7 @@ namespace leech
     role: u8 = UNSEEN
     dir: bool = false
     incomplete: bool = false
+    contains_managed: bool = false
 }
 
 // What a node is to the bloat rules.
@@ -26,8 +27,9 @@ priv const PROJECT: u8 = 1
 priv const SYSTEM: u8 = 2
 priv const BLOAT: u8 = 3
 priv const INSIDE: u8 = 4
+priv const MANAGED_DATA: u8 = 5
 
-/// One folder that can go.
+/// One folder worth inspecting. Some require the owning tool for cleanup.
 @derive(Copy) pub struct Item {
     identity: FolderId = FolderId {}
     node: u32
@@ -36,6 +38,7 @@ priv const INSIDE: u8 = 4
     touched: u32 = 0
     gone: bool = false
     matched: bool = false
+    inspect_only: bool = false
 }
 
 @derive(Copy) pub struct Sum { bytes: u64 = 0, count: u64 = 0 }
@@ -108,7 +111,20 @@ priv fn Disk.add_folder(mut d: Disk, b: Batch, l: Listed) -> bool {
     if i == 0 && std.os.target_os() == 2 && (l.denied || l.skipped || (l.marks & BARE) == BARE) {
         d.nodes[0].role = SYSTEM
     }
-    if i != 0 { d.judge(l.id, l.identity) }
+    if l.cleanup == CLEANUP_MANAGED || l.cleanup == CLEANUP_PROTECTED {
+        // A generic cache may enclose a custom manager root. Do not offer the parent in
+        // place of the protected folder, even when it was discovered in an earlier batch.
+        let at = i
+        while !d.nodes[at].contains_managed {
+            d.nodes[at].contains_managed = true
+            if at == 0 { break }
+            at = d.nodes[at].parent.to_u64()
+        }
+    }
+    if l.cleanup != CLEANUP_NORMAL || d.nodes[i].role == MANAGED_DATA {
+        d.nodes[i].role = MANAGED_DATA
+        if l.cleanup == CLEANUP_MANAGED { d.items.push(Item { node: l.id, kind: .Packages, inspect_only: true }) }
+    } else if i != 0 { d.judge(l.id, l.identity) }
     let role = d.nodes[i].role
     let inside = role == BLOAT || role == INSIDE
     let sum = l.loose
@@ -182,18 +198,21 @@ pub fn Disk.finish(mut d: Disk) {
     let n = d.nodes.len()
     for k in 1..n {
         let i = n - k
-        if d.nodes[i].role == BLOAT || d.nodes[i].role == UNSEEN { continue }
+        let role = d.nodes[i].role
+        if role == BLOAT || role == UNSEEN { continue }
         let p = d.nodes[i].parent.to_u64()
+        if role == MANAGED_DATA && d.nodes[p].role != MANAGED_DATA { continue }
         // Propagate checkout markers only inside the enclosing cache.
         if (d.nodes[p].role == INSIDE || d.nodes[p].role == BLOAT) && (d.nodes[i].marks & GIT) != 0 {
             d.nodes[p].marks = d.nodes[p].marks | GIT
         }
         d.nodes[p].newest = std.num.max(d.nodes[p].newest, d.nodes[i].newest)
     }
-    // Protect both ordinary checkouts and linked worktrees inside caches.
+    // Protect ordinary checkouts, worktrees and managed installs inside generic caches.
     let candidates = std.mem.replace(mut d.items, [])
     for item in candidates {
-        if (d.nodes[item.node.to_u64()].marks & GIT) == 0 { d.items.push(item) }
+        let node = d.nodes[item.node.to_u64()]
+        if item.inspect_only || ((node.marks & GIT) == 0 && !node.contains_managed) { d.items.push(item) }
     }
     for node in d.trees { d.items.push(Item { node, kind: .Tree }) }
     for it in mut d.items {
@@ -203,7 +222,7 @@ pub fn Disk.finish(mut d: Disk) {
     if d.nodes[0].incomplete {
         let scanned = std.mem.replace(mut d.items, [])
         for item in scanned {
-            if !item.kind.drains() || !d.nodes[item.node.to_u64()].incomplete { d.items.push(item) }
+            if item.inspect_only || !item.kind.drains() || !d.nodes[item.node.to_u64()].incomplete { d.items.push(item) }
         }
     }
     d.sort()
@@ -269,7 +288,8 @@ pub fn Disk.measure(mut d: Disk, f: Filters, scope: u32) {
         if (it.kind == .Tree) != f.trees || it.gone || bytes == 0 || bytes < MIN_BYTES[f.size] || it.age_days(d.now) < AGES[f.age] { continue }
         if !d.under(it.node, scope) { continue }
         if f.query != "" {
-            let path = std.text.lower("${d.below(it.node)} ${it.kind.label()}")
+            let where = if it.inspect_only { d.path(it.node) } else { d.below(it.node) }
+            let path = std.text.lower("$where ${it.kind.label()}")
             let ok = for term in terms { if term != "" && !path.contains(term) { break false } } else { true }
             if !ok { continue }
         }
