@@ -189,14 +189,14 @@ priv fn vessels(a: App, mut v: ui.View<Msg>, cs: [Cell], from: ui.Rect, to: ui.R
         let r = carry(c.at, from, to)
         let k = alpha * c.seen
         if k < 0.01 || !on_map(r, full) { continue }
-        if std.os.target_os() != 1 {
+        if !a.liquid {
             windows_cell(mut v, c, r, k, a.hover == Option.Some(c.top) || a.picked == Option.Some(c.node))
             continue
         }
         let _ = v.paint_rect(vessel_mark(c, r, k, a.hover == Option.Some(c.top) && c.node != REST, a.picked == Option.Some(c.node), a.time))
     }
     for c in cs {
-        if std.os.target_os() != 1 { break }
+        if !a.liquid { break }
         if c.group || c.level < 0.12 || c.at.w * c.at.h < 700.0 { continue }
         let r = carry(c.at, from, to)
         if !on_map(r, full) { continue }
@@ -204,7 +204,7 @@ priv fn vessels(a: App, mut v: ui.View<Msg>, cs: [Cell], from: ui.Rect, to: ui.R
         let _ = v.paint_rect(halo_mark(r, alpha * c.seen * (0.25 + 0.75 * std.num.min(c.level, 1.0)) * (0.30 + 0.70 * size), false))
     }
     for c in cs {
-        if std.os.target_os() != 1 { break }
+        if !a.liquid { break }
         if a.picked == Option.Some(c.node) { let _ = v.paint_rect(halo_mark(carry(c.at, from, to), alpha * 0.6, true)) }
     }
     for c in cs {
@@ -327,7 +327,7 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
             if a.flow.enabled || std.os.target_os() != 1 {
                 v.stack("drop", ui.Box { w: .Fixed(drop), h: .Fixed(drop * 1.145) }) { mut v =>
                     let share = std.num.clamp(a.shown / std.num.max(1.0, d.bytes(a.focus).to_f64()), 0.0, 1.0)
-                    if std.os.target_os() != 1 { windows_drop(mut v, 0.0, 0.0, drop, share.to_f32()); return }
+                    if !a.flow.enabled { windows_drop(mut v, 0.0, 0.0, drop, share.to_f32()); return }
                     let _ = v.paint_rect(flow_mark(ui.Rect.new(0.0, 0.0, drop, drop * 1.145), if a.flow.open { a.flow.clock } else { a.time }, share.to_f32(), 0.0, -2.0, 0.0, 0.0, 0.0))
                 }
             }
@@ -472,7 +472,7 @@ priv fn kinds(a: App, d: Disk, mut v: ui.View<Msg>, w: f32) {
             let s = v.style(ui.Style { radius: 7.0, clip_children: true, bg: .Some(ink(SOLID, 1.0)), hover_bg: .Some(ink(LIFTED, 1.0)), border_w: 1.0, border: .Some(ink(BONE, if on { 0.8 } else { 0.0 })) })
             v.stack(k.label(), ui.Box { w: .Fixed(w), h: .Fixed(29.0), style: s }) { mut v =>
                 v.on_click(.Category(k))
-                if a.flow.enabled {
+                if a.liquid {
                     let _ = v.paint_rect(category_mark(a.bars[k.ix()], k, w, dim, a.time))
                 } else {
                     let width: f32 = if sum.bytes == 0 { 0.0 } else { std.num.max(w * (sum.bytes.to_f64() / most).to_f32(), 3.0) }
@@ -487,7 +487,7 @@ priv fn kinds(a: App, d: Disk, mut v: ui.View<Msg>, w: f32) {
                     v.text("size", size_text(sum.bytes), font(mut v, 13.0, ui.FACE_MEDIUM, 0.96 * dim))
                 }
             }
-            if a.flow.enabled {
+            if a.liquid {
                 v.on_input() { move e =>
                     match e.kind {
                         .Move => .Send(.StirCategory { kind: k, x: e.x / w })
@@ -770,7 +770,7 @@ priv fn cutaway(a: App, mut v: ui.View<Msg>, full: ui.Rect) {
         let m = a.plane(i)
         let layer: view Layer = a.flow.layers[i]
         let y = m.at.y + m.at.h * 0.5 - 30.0
-        let name = if layer.root == 0 && a.whole { "This Mac" } else { a.disk.name(layer.root) }
+        let name = if layer.root == 0 && a.whole && std.os.target_os() == 1 { "This Mac" } else { a.disk.name(layer.root) }
         flow_text(mut v, "LEVEL 0${i + 1}", 4.0, y, name_width, 10.5, 0xff7782)
         flow_text(mut v, name, 4.0, y + 18.0, name_width, 14.0, BONE)
         flow_text(mut v, size_text(if a.matches_only { a.disk.bloat(layer.root) } else { a.disk.bytes(layer.root) }), 4.0, y + 39.0, name_width, 12.0, 0xcaa7ac)

@@ -188,7 +188,7 @@ fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<
     defer sh.close()
     if std.os.target_os() == 1 { Skin.set_dock_icon() }
     load_font(mut sh)
-    let _ = dress(sh)
+    app.liquid = dress(sh)
     app.flow.enabled = dress_flow(sh)
     let scene = ui.Scene.open<Msg>(2048, w, h)
     app.act(.Rescan)

@@ -88,6 +88,8 @@ pkgs.llvmPackages.stdenv.mkDerivation {
   '';
   installPhase = ''
     install -Dm755 leech $out/bin/leech
+    install -Dm644 ${./LICENSE} $out/share/licenses/leech/LICENSE
+    install -Dm644 ${./tools/blood-ui.LICENSE} $out/share/licenses/leech/Blood-UI.LICENSE
     wrapProgram $out/bin/leech --prefix PATH : ${
       lib.makeBinPath [
         pkgs.git

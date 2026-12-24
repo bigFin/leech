@@ -24,7 +24,8 @@ pub fn run(move app: leech.App, args: [str]) -> u8 needs { ui.WindowHost, leech.
         reader.join_ok()
     }
     tape.reverse()
-    render(move app, move tape, std.num.parse_f64(args[0]) ?? 0.0, std.num.parse_f64(args[1]) ?? 0.0, if args.len > 2 { std.num.parse_f64(args[2]) ?? 1.0 } else { 1.0 }, if args.len > 3 { (std.num.parse_f64(args[3]) ?? 1.0).to_u64() } else { 1 }, if args.len > 4 { args[4] } else { "" })
+    let every = if args.len > 3 { (std.num.parse_f64(args[3]) ?? 1.0).to_u64() } else { 1 }
+    render(move app, move tape, std.num.parse_f64(args[0]) ?? 0.0, std.num.parse_f64(args[1]) ?? 0.0, if args.len > 2 { std.num.parse_f64(args[2]) ?? 1.0 } else { 1.0 }, std.num.max(every, 1u64), if args.len > 4 { args[4] } else { "" })
 }
 
 /// What happens when, in frames after the end of the scan.
@@ -98,7 +99,11 @@ fn render(move app: leech.App, move tape: Vec<Late>, from: f64, to: f64, speed: 
     if !sh.is_open() { return 3 }
     defer sh.close()
     leech.load_font(mut sh)
-    if std.os.target_os() == 1 && !leech.dress(sh) { std.sys.Stdio.eprintln("leech: the shaders do not compile"); return 6 }
+    app.liquid = leech.dress(sh)
+    if !app.liquid {
+        if std.os.target_os() == 1 { std.sys.Stdio.eprintln("leech: the shaders do not compile"); return 6 }
+        if std.os.linux() { std.sys.Stdio.eprintln("leech: liquid shader unavailable; rendering flat tiles") }
+    }
     app.flow.enabled = leech.dress_flow(sh)
     if !app.flow.enabled && mode != "" { std.sys.Stdio.eprintln("leech: cutaway shader failed"); return 6 }
     let scene = ui.Scene.open<leech.Msg>(2048, W, H)
@@ -139,6 +144,7 @@ fn render(move app: leech.App, move tape: Vec<Late>, from: f64, to: f64, speed: 
         if frame.to_f64() < from * 60.0 || frame % every != 0 { continue }
         let _ = sh.present_offscreen(mut scene, kind, true)
         let n = sh.pixel_size().byte_len()
+        if n == 0 { std.sys.Stdio.eprintln("leech: no headless render target"); return 4 }
         if px.len() != n { px = std.buf.filled<u8>(n, 0) }
         let got = { let into: [u8] = std.buf.slice_u8_mut(mut px, 0, n); sh.read_pixels(mut into) }
         if got != n { return 4 }
