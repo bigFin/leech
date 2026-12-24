@@ -1,0 +1,104 @@
+namespace leech
+
+test "Linux mount list keeps real targets and decodes kernel path escapes" {
+    let info = "1 0 8:0 / / rw - ext4 /dev/sda rw\n"
+    info.push("2 1 0:1 / /proc rw - proc proc rw\n")
+    info.push("3 1 0:2 / /run/user/1000 rw - tmpfs tmpfs rw\n")
+    info.push(r"4 1 8:2 / /run/media/me/My\040Disk rw - ext4 /dev/sdb rw")
+    info.push("\n")
+    info.push(r"5 1 8:3 / /mnt/a\011b\012c\134040 rw - ext4 /dev/sdc rw")
+    info.push("\n6 1 8:4 / /nix rw - btrfs /dev/sda rw\n7 1 8:5 / /nix rw - btrfs /dev/sdd rw\n")
+    let mounted = parse_mounts(info)
+    assert mounted.len() == 4
+    assert mounted[0].path == "/"
+    assert mounted[1].path == "/mnt/a\tb\nc\\040"
+    assert mounted[2].path == "/nix" && mounted[2].id == 7
+    assert mounted[3].path == "/run/media/me/My Disk"
+    assert mount_id("pos:\t0\nmnt_id:\t16\nino:\t97\n") == 16
+}
+
+test "Linux picker and FileManager1 preserve path bytes rather than shell or URI syntax" {
+    assert picker_path("/tmp/with space \n") == "/tmp/with space "
+    assert picker_path("/tmp/ends in newline\n\n") == "/tmp/ends in newline\n"
+    assert reveal_items("/tmp/avec café#%?'\\x") == "['file:///tmp/avec%20caf%C3%A9%23%25%3F%27%5Cx']"
+}
+
+test "Linux navigation keeps the current scan on cancel or error and resets it only on success" {
+    if !std.os.linux() { return }
+    let a = App { place: "/old", home: "/home/me", disk: Disk.new("/old", 11), busy: true, reading: true }
+    a.filters.query = "retained"
+    a.act(.Browse)
+    assert a.jobs.len() == 1 && a.jobs[0] is .Browse { path } && path == "/old"
+    a.act(.Home)
+    assert a.jobs.len() == 1
+    a.jobs.clear()
+    a.take(.Navigated(.Cancelled))
+    assert !a.navigating && a.jobs.is_empty() && a.disk.root == "/old" && a.filters.query == "retained"
+    a.act(.Home)
+    assert a.jobs[0] is .Navigate { path, mount } && path == "/home/me" && mount.is_none()
+    a.jobs.clear()
+    a.take(.Navigated(.Unavailable("not available")))
+    assert !a.navigating && a.nav_note == "not available" && a.disk.root == "/old"
+    a.act(.Volumes)
+    assert a.navigating && a.jobs[0] is .ListVolumes && a.nav_note == ""
+    a.jobs.clear()
+    a.take(.Volumes([Mount { id: 57, path: "/mnt/disk" }]))
+    a.act(.MountAt(0))
+    assert a.jobs[0] is .Navigate { path, mount } && path == "/mnt/disk" && mount == .Some(57)
+    a.jobs.clear()
+    a.take(.Navigated(.Ready { path: "/mnt/disk", space: Space { total: 2000, free: 1000 }, whole: true, now: 12 }))
+    assert a.disk.root == "/mnt/disk" && a.place == "/mnt/disk" && a.whole && a.space.free == 1000
+    assert a.disk.now == 12 && a.filters.query == "" && a.reading && a.jobs[0] is .Scan
+}
+
+test "Linux locations accept real directories and reject files or stale mount selections" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, Volume } {
+        let dir = std.r#test.TempDir.with_prefix("leech-nav")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.path.join(dir.path(), "follow me ")
+        let link = std.path.join(dir.path(), "link")
+        let file = std.path.join(dir.path(), "file")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.symlink(folder, link)?
+        std.sys.write_text(file, "not a directory")?
+        assert linux_location(file, .None) is .Unavailable(_)
+        assert linux_location(folder, .Some(0xFFFF_FFFF)) is .Unavailable(_)
+        assert linux_location(link, .None) is .Ready { path, space, whole, .. } && path == folder && space.total > 0 && !whole
+        let mounts = linux_mounts()
+        assert mounts.len() > 0 && mounts[0].path == "/"
+        assert linux_location("/", .Some(mounts[0].id)) is .Ready { whole: true, .. }
+    }
+}
+
+test "Linux header routes Home, the folder shortcut, and mounted volume selection" {
+    if !std.os.linux() { return }
+    let a = App { place: "/old", home: "/home/me", disk: Disk.new("/old", 0) }
+    a.resize(1440.0, 900.0)
+    let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x: 920.0, y: 25.0 }, draw, test_action)
+    scene.input_with(mut a, .Up { x: 920.0, y: 25.0 }, draw, test_action)
+    assert a.jobs.len() == 1 && a.jobs[0] is .Navigate { path, mount } && path == "/home/me" && mount.is_none()
+    a.jobs.clear()
+    a.take(.Navigated(.Cancelled))
+    scene.invalidate()
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } }, draw, test_action)
+    assert a.jobs.len() == 1 && a.jobs[0] is .Browse { path } && path == "/old"
+    a.jobs.clear()
+    a.take(.Navigated(.Cancelled))
+    scene.invalidate()
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x: 850.0, y: 25.0 }, draw, test_action)
+    scene.input_with(mut a, .Up { x: 850.0, y: 25.0 }, draw, test_action)
+    assert a.jobs.len() == 1 && a.jobs[0] is .ListVolumes
+    a.jobs.clear()
+    a.take(.Volumes([Mount { id: 57, path: "/mnt/disk" }]))
+    scene.invalidate()
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x: 850.0, y: 60.0 }, draw, test_action)
+    scene.input_with(mut a, .Up { x: 850.0, y: 60.0 }, draw, test_action)
+    assert a.jobs.len() == 1 && a.jobs[0] is .Navigate { path, mount } && path == "/mnt/disk" && mount == .Some(57)
+}

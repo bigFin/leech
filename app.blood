@@ -14,13 +14,14 @@ priv const EBB: f32 = 0.95
 /// While the disk is read, the map is laid out again this often, in seconds.
 priv const REFRESH: f32 = 0.16
 
-pub enum Job { Scan, Check { node: u32, path: str, online: bool }, Trash { node: u32, path: str, identity: FolderId }, Reveal { path: str }, OpenFolder { path: str } }
-pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, problem: str } }
+pub enum Job { Scan, Check { node: u32, path: str, online: bool }, Trash { node: u32, path: str, identity: FolderId }, Reveal { path: str }, OpenFolder { path: str }, Browse { path: str }, ListVolumes, Navigate { path: str, mount: Option<u64> } }
+pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, problem: str }, Volumes(Vec<Mount>), Navigated(Navigation) }
 
 @derive(Eq) pub enum Msg {
     ToggleFolder(u32), ClearBulk, ReviewBulk, MoveBulk, FileLocation, ReviewList, ThreeD(bool), Replay, Pause, Detail, Large, Trace(u32), Release { x: f32, y: f32 },
     Trees(bool), CheckTree(bool), Search(str), Size(u64), StirCategory { kind: Kind, x: f32 }, Category(Kind), ResetFilters, Layout(bool), Sort, Page(bool), Locate,
-    Hover { x: f32, y: f32 }, Leave, Press { x: f32, y: f32 }, Go(u32), Up, Age(u64), Pick(u32), Drain, Reveal, OpenFolder, CopyPath, Rescan }
+    Hover { x: f32, y: f32 }, Leave, Press { x: f32, y: f32 }, Go(u32), Up, Age(u64), Pick(u32), Drain, Reveal, OpenFolder, CopyPath, Rescan,
+    Browse, Home, Volumes, MountAt(u64), DismissNavigation }
 
 /// The size of the whole volume and what is free on it, in bytes. Zero when unknown.
 @derive(Copy) pub struct Space { total: u64 = 0, free: u64 = 0 }
@@ -36,6 +37,10 @@ pub struct App {
     /// How to name the folder that is read, and whether it is the whole disk.
     place: str
     whole: bool = false
+    home: str = ""
+    navigating: bool = false
+    volumes: Option<Vec<Mount>> = .None
+    nav_note: str = ""
     disk: Disk
     review: bool = false
     flow: Flow = Flow {}
@@ -163,6 +168,28 @@ pub fn App.grew(mut a: App, reading: bool) {
 
 pub fn App.take(mut a: App, move done: Done) {
     match move done {
+        .Volumes(mounts) => {
+            a.navigating = false
+            if mounts.is_empty() { a.nav_note = "Could not read mounted volumes." }
+            else { a.volumes = .Some(move mounts) }
+        }
+        .Navigated(result) => {
+            a.navigating = false
+            match move result {
+                .Cancelled => {}
+                .Unavailable(problem) => a.nav_note = move problem
+                .Ready { path, space, whole, now } => {
+                    a.place = short_place(path, a.home)
+                    a.space = space
+                    a.whole = whole
+                    a.bulk = Bulk {}
+                    a.review = false
+                    a.shown = 0.0
+                    a.drained = 0
+                    a.start_scan(path, now)
+                }
+            }
+        }
         .Checked { node, review } => {
             a.busy = false
             a.checking = .None
@@ -272,6 +299,12 @@ fn App.filter_changed(mut a: App) {
 
 pub fn App.act(mut a: App, msg: Msg) {
     if a.bulk.pending > 0 { return }
+    match msg {
+        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation => { a.navigate(msg); return }
+        .Up if a.volumes.is_some() => { a.volumes = .None; return }
+        .Drain | .MoveBulk | .CheckTree(_) | .Rescan if a.navigating => return
+        _ => {}
+    }
     if !a.bulk.nodes.is_empty() {
         match msg {
             .Up => {
@@ -481,32 +514,64 @@ pub fn App.act(mut a: App, msg: Msg) {
             a.armed = false
             a.jobs.push(.Reveal { path: a.disk.path(node) })
         }
-        .Rescan => {
-            if a.busy { return }
-            a.busy = true
-            a.reading = true
-            a.flow = Flow { enabled: a.flow.enabled, open: a.flow.open, detail: a.flow.detail, turn: a.flow.turn }
-            a.bars = [Bar {}; 15]
-            a.disk = Disk.new(a.disk.root, a.disk.now)
-            a.focus = 0
-            a.armed = false
-            a.note = ""
-            a.ebb = 0.0
-            a.hover = .None
-            a.mouse = .None
-            a.reviews = std.Map.new()
-            a.results.clear()
-            a.page = 0
-            a.matches_only = false
-            a.zoom = 1.0
-            a.picked = .None
-            a.filters = Filters {}
-            a.took = 0.0
-            a.cells.clear()
-            a.past.clear()
-            a.jobs.push(.Scan)
-        }
+        .Rescan => { if !a.busy { a.start_scan(a.disk.root.clone(), a.disk.now) } }
+        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation => {}
     }
+}
+
+fn App.navigate(mut a: App, msg: Msg) {
+    if !std.os.linux() { return }
+    if msg is .DismissNavigation { a.nav_note = ""; return }
+    if msg is .Volumes && a.volumes.is_some() { a.volumes = .None; return }
+    if a.navigating || (a.busy && !a.reading) { return }
+    match msg {
+        .Browse => {
+            let path = a.disk.path(a.focus)
+            a.jobs.push(.Browse { path: if path.contains("�") { a.disk.root.clone() } else { move path } })
+        }
+        .Home => {
+            if !a.home.starts_with("/") { a.nav_note = "Your home folder is not set."; return }
+            a.jobs.push(.Navigate { path: a.home.clone(), mount: .None })
+        }
+        .Volumes => a.jobs.push(.ListVolumes)
+        .MountAt(index) => {
+            let .Some(mounts) = a.volumes else { return }
+            if index >= mounts.len() { return }
+            a.jobs.push(.Navigate { path: mounts[index].path.clone(), mount: .Some(mounts[index].id) })
+        }
+        _ => return
+    }
+    a.navigating = true
+    a.volumes = .None
+    a.nav_note = ""
+}
+
+fn App.start_scan(mut a: App, root: str, now: u32) {
+    a.busy = true
+    a.reading = true
+    a.flow = Flow { enabled: a.flow.enabled, open: a.flow.open, detail: a.flow.detail, turn: a.flow.turn }
+    a.bars = [Bar {}; 15]
+    a.disk = Disk.new(root, now)
+    a.focus = 0
+    a.armed = false
+    a.note = ""
+    a.ebb = 0.0
+    a.stale = 0.0
+    a.volumes = .None
+    a.nav_note = ""
+    a.hover = .None
+    a.mouse = .None
+    a.reviews = std.Map.new()
+    a.results.clear()
+    a.page = 0
+    a.matches_only = false
+    a.zoom = 1.0
+    a.picked = .None
+    a.filters = Filters {}
+    a.took = 0.0
+    a.cells.clear()
+    a.past.clear()
+    a.jobs.push(.Scan)
 }
 
 /// Use the same denominator for all rows, even during a partial scan.
