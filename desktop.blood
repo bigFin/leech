@@ -128,3 +128,28 @@ fn reveal_items(path: str) -> str {
     // A URI path permits apostrophes; the GVariant single-quoted string does not.
     "['${uri.replace("'", "%27")}']"
 }
+
+/// The packaged helper uses the machine's Nix client. Cancel it on window shutdown.
+fn nix_report(closing: std.sync.Atomic<bool>) -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("leech-nix-report")
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let waits: u64 = 0
+        loop {
+            if closing.load(.Acquire) || waits >= 1200 {
+                child.abort()
+                return ["Nix did not respond within two minutes. Refresh to try again."]
+            }
+            let status = try { child.wait_within(100_000_000)? } catch {
+                std.sys.IoError { .. } => { child.abort(); return ["Could not read the Nix report."] }
+            }
+            if status.is_some() { break }
+            waits += 1
+        }
+        let out = child.close()?
+        if out.status is .Code { code: 0 } && !out.stdout.trim().is_empty() { return out.stdout.lines() }
+        if !out.stderr.trim().is_empty() { return out.stderr.trim().lines() }
+        ["Nix could not inspect the store. Check that the Nix daemon is available."]
+    } catch { std.sys.IoError { .. } => ["Nix helper unavailable. Run Leech from the Nix package or development shell."] }
+}

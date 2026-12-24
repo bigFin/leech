@@ -34,6 +34,18 @@ The Linux scan lists the Nix store, Cargo registry and Git downloads, Flatpak in
 
 For local development with Blood 0.0.22 already installed, run `nix develop`, then `blood pkg fetch` and `blood test`.
 
+### Inspect Nix storage
+
+Select **Nix store** in the search row to see what keeps store paths alive. **Refresh** (Ctrl+R) takes a new snapshot. **Back to map** (Esc) returns to the same search. The report covers the local store regardless of the folder on the map. It uses the host’s Nix commands and never deletes a generation or runs a collection.
+
+```sh
+nix run .#report
+nix run .#report -- --all
+nix run .#report -- --json
+```
+
+A closure includes its dependencies, so adding closure sizes counts shared paths repeatedly. The report uses Nix archive (NAR) sizes. Actual disk space freed depends on filesystem allocation, compression, and hard links. A generation can be old and still be needed for rollback or kept alive by other roots. Reports may include local paths; review them before sharing.
+
 ## Windows preview
 
 Use Windows 10 or 11 on a processor that supports x86-64-v3; AVX2 alone is not sufficient. Extract the Windows zip from [Releases](https://github.com/cyriltovena/leech/releases). Open **Leech.exe** to scan your user profile. The preview is unsigned. If Windows reports a missing VCRUNTIME140.dll, install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe). You can also drag a folder onto the executable or use PowerShell.

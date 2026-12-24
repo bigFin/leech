@@ -1,4 +1,8 @@
-{ pkgs, shell }:
+{
+  pkgs,
+  shell,
+  report,
+}:
 let
   inherit (pkgs) lib;
   arm = pkgs.stdenv.hostPlatform.isAarch64;
@@ -85,6 +89,9 @@ pkgs.llvmPackages.stdenv.mkDerivation {
   doCheck = true;
   checkPhase = ''
     blood test
+    cp ${./tools/nix-report.py} nix-report.py
+    cp ${./tools/test_nix_report.py} test_nix_report.py
+    ${pkgs.python3}/bin/python3 -B -m unittest test_nix_report
   '';
   installPhase = ''
     install -Dm755 leech $out/bin/leech
@@ -92,6 +99,7 @@ pkgs.llvmPackages.stdenv.mkDerivation {
     install -Dm644 ${./tools/blood-ui.LICENSE} $out/share/licenses/leech/Blood-UI.LICENSE
     wrapProgram $out/bin/leech --prefix PATH : ${
       lib.makeBinPath [
+        report
         pkgs.git
         pkgs.glib
         pkgs.xdg-utils

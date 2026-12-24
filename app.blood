@@ -14,14 +14,14 @@ priv const EBB: f32 = 0.95
 /// While the disk is read, the map is laid out again this often, in seconds.
 priv const REFRESH: f32 = 0.16
 
-pub enum Job { Scan, Check { node: u32, path: str, online: bool }, Trash { node: u32, path: str, identity: FolderId }, Reveal { path: str }, OpenFolder { path: str }, Browse { path: str }, ListVolumes, Navigate { path: str, mount: Option<u64> } }
-pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, problem: str }, Volumes(Vec<Mount>), Navigated(Navigation) }
+pub enum Job { Scan, Check { node: u32, path: str, online: bool }, Trash { node: u32, path: str, identity: FolderId }, Reveal { path: str }, OpenFolder { path: str }, Browse { path: str }, ListVolumes, InspectNix, Navigate { path: str, mount: Option<u64> } }
+pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, problem: str }, Volumes(Vec<Mount>), NixReport(Vec<str>), Navigated(Navigation) }
 
 @derive(Eq) pub enum Msg {
     ToggleFolder(u32), ClearBulk, ReviewBulk, MoveBulk, FileLocation, ReviewList, ThreeD(bool), Replay, Pause, Detail, Large, Trace(u32), Release { x: f32, y: f32 },
     Trees(bool), CheckTree(bool), Search(str), Size(u64), StirCategory { kind: Kind, x: f32 }, Category(Kind), ResetFilters, Layout(bool), Sort, Page(bool), Locate,
     Hover { x: f32, y: f32 }, Leave, Press { x: f32, y: f32 }, Go(u32), Up, Age(u64), Pick(u32), Drain, Reveal, OpenFolder, CopyPath, Rescan,
-    Browse, Home, Volumes, MountAt(u64), DismissNavigation }
+    Browse, Home, Volumes, MountAt(u64), DismissNavigation, ShowNix, RefreshNix, CloseNix }
 
 /// The size of the whole volume and what is free on it, in bytes. Zero when unknown.
 @derive(Copy) pub struct Space { total: u64 = 0, free: u64 = 0 }
@@ -41,6 +41,9 @@ pub struct App {
     navigating: bool = false
     volumes: Option<Vec<Mount>> = .None
     nav_note: str = ""
+    nix_open: bool = false
+    nix_loading: bool = false
+    nix_lines: Vec<str> = []
     disk: Disk
     review: bool = false
     flow: Flow = Flow {}
@@ -169,6 +172,7 @@ pub fn App.grew(mut a: App, reading: bool) {
 
 pub fn App.take(mut a: App, move done: Done) {
     match move done {
+        .NixReport(lines) => { a.nix_loading = false; a.nix_lines = move lines }
         .Volumes(mounts) => {
             a.navigating = false
             if mounts.is_empty() { a.nav_note = "Could not read mounted volumes." }
@@ -300,7 +304,24 @@ fn App.filter_changed(mut a: App) {
 
 pub fn App.act(mut a: App, msg: Msg) {
     if a.bulk.pending > 0 { return }
+    if a.nix_open {
+        match msg {
+            .CloseNix | .Up => a.nix_open = false
+            .RefreshNix if !a.nix_loading => { a.nix_loading = true; a.jobs.push(.InspectNix) }
+            _ => {}
+        }
+        return
+    }
     match msg {
+        .ShowNix => {
+            if !std.os.linux() || a.navigating || (a.busy && !a.reading) { return }
+            a.armed = false
+            a.bulk.review = false
+            a.volumes = .None
+            a.nix_open = true
+            if !a.nix_loading { a.nix_loading = true; a.jobs.push(.InspectNix) }
+            return
+        }
         .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation => { a.navigate(msg); return }
         .Up if a.volumes.is_some() => { a.volumes = .None; return }
         .Drain | .MoveBulk | .CheckTree(_) | .Rescan if a.navigating => return
@@ -516,7 +537,7 @@ pub fn App.act(mut a: App, msg: Msg) {
             a.jobs.push(.Reveal { path: a.disk.path(node) })
         }
         .Rescan => { if !a.busy { a.start_scan(a.disk.root.clone(), a.disk.now) } }
-        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation => {}
+        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation | .ShowNix | .RefreshNix | .CloseNix => {}
     }
 }
 

@@ -7,7 +7,11 @@
     { self, nixpkgs, ... }:
     {
       packages = nixpkgs.lib.mapAttrs (system: shells: {
+        report = nixpkgs.legacyPackages.${system}.writeShellScriptBin "leech-nix-report" ''
+          exec ${nixpkgs.legacyPackages.${system}.python3}/bin/python3 -I ${./tools/nix-report.py} "$@"
+        '';
         default = import ./package.nix {
+          report = self.packages.${system}.report;
           pkgs = nixpkgs.legacyPackages.${system};
           shell = shells.default;
         };
@@ -129,6 +133,7 @@
                 (lib.getBin pkgs.glib)
                 pkgs.xdg-utils
                 pkgs.zenity
+                self.packages.${system}.report
               ];
               buildInputs = desktopLibraries;
 

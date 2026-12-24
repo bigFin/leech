@@ -107,6 +107,7 @@ fn work_off(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>, closin
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
         match move job {
             .Scan => {}
+            .InspectNix => { let _ = results.try_send(.NixReport(nix_report(closing))) }
             .ListVolumes => { let _ = results.try_send(.Volumes(linux_mounts())) }
             .Browse { path } => {
                 let result = choose_linux_folder(path, closing)

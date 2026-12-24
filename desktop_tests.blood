@@ -102,3 +102,32 @@ test "Linux header routes Home, the folder shortcut, and mounted volume selectio
     scene.input_with(mut a, .Up { x: 850.0, y: 60.0 }, draw, test_action)
     assert a.jobs.len() == 1 && a.jobs[0] is .Navigate { path, mount } && path == "/mnt/disk" && mount == .Some(57)
 }
+
+test "Nix report disarms cleanup and returns to the same map without duplicate requests" {
+    if !std.os.linux() { return }
+    let a = App { place: "/tmp", disk: Disk.new("/tmp", 0), armed: true }
+    a.bulk.review = true
+    a.filters.query = "keep this search"
+    a.act(.ShowNix)
+    assert a.nix_open && a.nix_loading && !a.armed && !a.bulk.review
+    assert a.jobs.len() == 1 && a.jobs[0] is .InspectNix
+    a.act(.RefreshNix)
+    a.act(.Drain)
+    a.act(.Up)
+    assert !a.nix_open && a.nix_loading
+    a.act(.ShowNix)
+    assert a.jobs.len() == 1
+    a.jobs.clear()
+    a.take(.NixReport(["Test generation", "", "2 GiB shared"]))
+    assert !a.nix_loading && a.nix_lines.len() == 3
+    a.resize(900.0, 640.0)
+    let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Char { ch: 'r' }, mods: ui.Mods { cmd: true } }, draw, test_action)
+    assert a.nix_loading && a.jobs.len() == 1 && a.jobs[0] is .InspectNix
+    scene.input_with(mut a, .Key { key: .Escape, mods: ui.Mods {} }, draw, test_action)
+    assert !a.nix_open && a.filters.query == "keep this search" && a.disk.root == "/tmp"
+    a.take(.NixReport(["Updated"]))
+    assert !a.nix_open && !a.nix_loading && a.nix_lines[0] == "Updated"
+}
