@@ -17,8 +17,9 @@ pub fn main() -> u8 {
             }
         } else if !root.starts_with("/") { root = std.path.normalize(std.path.join(std.sys.Env.var("PWD") ?? "/", root)) }
         if !(std.sys.Fs.exists(root) ?? false) { std.sys.Stdio.eprintln("leech: $root does not exist"); return 1 }
-        let now = seconds_now()
-        let app = App { place: short_place(root, home), home: home.clone(), whole: root == "/" || win && root.len() == 3 && root.ends_with(":/"), nix_available: nix_available(), disk: Disk.new(real_root(root), now), space: space_of(root) }
+        let now_u64 = seconds_now_u64()
+        let now = std.num.min(now_u64, 0xFFFF_FFFF).to_u32()
+        let app = App { place: short_place(root, home), home: home.clone(), whole: root == "/" || win && root.len() == 3 && root.ends_with(":/"), nix_available: nix_available(), disk: Disk.new(real_root(root), now), now: now_u64, space: space_of(root) }
         if args.len() > 1 && args[1] == "--render" { return leech.shots.run(move app, args.view_of()[2..args.len()]) }
         if args.len() > 1 && args[1] == "--time" { return time_scan(app.disk.root, now) }
         let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
@@ -39,7 +40,8 @@ pub fn main() -> u8 {
 }
 
 /// Unix seconds, to compare with the times of files.
-priv fn seconds_now() -> u32 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u32() }
+fn seconds_now_u64() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+priv fn seconds_now() -> u32 needs { std.sys.Clock } { std.num.min(seconds_now_u64(), 0xFFFF_FFFF).to_u32() }
 
 /// Where the files of `root` really are. `/` shows the user's files through links into the data
 /// volume, so everything outside macOS itself is found there, once and under its usual path.
@@ -190,7 +192,7 @@ fn time_scan(root: str, now: u32) -> u8 needs { std.sys.Env, std.tasks.Tasks, st
 }
 
 /// Shows the window and keeps reading the disk until the user closes it.
-fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> u8 needs { std.sys.Env, std.sys.Fs, ui.WindowHost, Skin, std.tasks.Tasks, std.os.Libc, Folder } {
+fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, Skin, std.tasks.Tasks, std.os.Libc, Folder } {
     let (w, h) = (1440.0f32, 900.0f32)
     let sh = ui.Window.open(w, h, "Leech", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 900.0, min_h_pt: 640.0 })
     if !sh.is_open() { return 2 }
@@ -207,7 +209,9 @@ fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<
 }
 
 /// One scan and the time until the next one. True when the user asks for another.
-fn session(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> bool needs { std.sys.Env, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, std.os.Libc, Folder } {
+fn session(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, std.tasks.Tasks, std.os.Libc, Folder } {
+    app.now = seconds_now_u64()
+    app.disk.now = std.num.min(app.now, 0xFFFF_FFFF).to_u32()
     let scan = Scan.new()
     scan.linux_environment()
     defer (move scan).close()
@@ -223,12 +227,13 @@ fn session(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, jobs: std.
     again
 }
 
-fn turn(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, scan: Scan, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> bool needs { std.sys.Fs, ui.WindowHost } {
+fn turn(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, scan: Scan, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let started = std.perf.now_ns()
     let last = started
     let moving = true
     loop {
+        app.now = seconds_now_u64()
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
         let open = sh.poll_inputs_with(if moving { 1 } else { 60 }, mut into, mut scene, mut app, ui.OutlineText {}, draw) { mut a, move msg, move cmds => a.act(msg); move cmds }
         if !open { return false }

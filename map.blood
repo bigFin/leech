@@ -34,6 +34,8 @@ pub const MODES: u64 = 3
     level: f32 = 0.0
     goal: f32 = 0.0
     speed: f32 = 0.0
+    /// Share of this cell's bytes that were modified at or after the active recent cutoff.
+    recent: f32 = 0.0
     /// Height and speed of the three slowest waves that fit the vessel.
     wave: [f32; 3] = [0.0; 3]
     push: [f32; 3] = [0.0; 3]
@@ -45,7 +47,7 @@ pub const MODES: u64 = 3
     overlay: u8 = 0
 }
 
-@derive(Copy) priv struct Part { node: u32, bytes: u64 }
+@derive(Copy) priv struct Part { node: u32, bytes: u64, recent: u64 = 0 }
 
 /// Splits `area` into one rectangle per size, in order, each as close to a square as possible
 /// (Bruls, Huizing and van Wijk, "Squarified Treemaps"). Sizes must be positive and descending.
@@ -85,27 +87,41 @@ pub fn squarify(sizes: [f64], area: ui.Rect) -> Vec<ui.Rect> {
     out
 }
 
+priv fn part_bytes(d: Disk, node: u32, matches: bool, recent_only: bool) -> u64 {
+    if recent_only && matches { std.num.min(d.bloat(node), d.recent_bytes(node)) }
+    else if recent_only { d.recent_bytes(node) }
+    else if matches { d.bloat(node) }
+    else { d.bytes(node) }
+}
+
 /// The parts of `node` that are large enough to draw in `area`, largest first, plus the rest.
-priv fn parts(d: Disk, node: u32, area: f32, matches: bool) -> Vec<Part> {
+priv fn parts(d: Disk, node: u32, area: f32, matches: bool, recent_only: bool) -> Vec<Part> {
     let all: Vec<Part> = []
-    let total = if matches { d.bloat(node) } else { d.bytes(node) }
+    let total = part_bytes(d, node, matches, recent_only)
     if total == 0 { return all }
     let least = (total.to_f64() * (MIN_AREA / area).to_f64()).to_u64() + 1
     let c = d.nodes[node.to_u64()].first
     let kept: u64 = 0
+    let kept_recent: u64 = 0
     while c != NONE {
-        let bytes = if matches { d.bloat(c) } else { d.bytes(c) }
-        if bytes >= least { all.push(Part { node: c, bytes }); kept += bytes }
+        let bytes = part_bytes(d, c, matches, recent_only)
+        if bytes >= least {
+            let rec = d.recent_bytes(c)
+            all.push(Part { node: c, bytes, recent: rec })
+            kept += bytes
+            kept_recent += rec
+        }
         c = d.nodes[c.to_u64()].next
     }
     all.sort_by(larger)
     if all.len() > MAX_PARTS {
-        for i in MAX_PARTS..all.len() { kept -= all[i].bytes }
+        for i in MAX_PARTS..all.len() { kept -= all[i].bytes; kept_recent = kept_recent.saturating_sub(all[i].recent) }
         all.truncate(MAX_PARTS)
     }
-    let rest = total - kept
+    let rest = total.saturating_sub(kept)
+    let rest_recent = d.recent_bytes(node).saturating_sub(kept_recent)
     if !all.is_empty() && rest >= least {
-        all.push(Part { node: REST, bytes: rest })
+        all.push(Part { node: REST, bytes: rest, recent: rest_recent })
         all.sort_by(larger)
     }
     all
@@ -118,13 +134,23 @@ priv fn Disk.opens(d: Disk, node: u32) -> bool { node != REST && d.is_dir(node) 
 /// Snaps to half points, which are whole pixels on a Retina screen.
 priv fn crisp(v: f32) -> f32 { std.f32.floor(v * 2.0 + 0.5) * 0.5 }
 
+@derive(Copy, Eq) pub struct MapMode {
+    matches_only: bool = false
+    recent_only: bool = false
+}
+
 /// The cells for `node` on a map of `w` by `h` points. A frame comes before the cells in it.
-pub fn cells(d: Disk, node: u32, w: f32, h: f32, matches: bool) -> Vec<Cell> {
+pub fn cells(d: Disk, node: u32, w: f32, h: f32, mode: MapMode) -> Vec<Cell> {
+    let matches = mode.matches_only
+    let recent_only = mode.recent_only
     let out: Vec<Cell> = []
     let r = ui.Rect.new(0.0, 0.0, w, h)
-    if d.worktrees && d.item_at(node).is_some() && d.bloat(node) == d.bytes(node) {
-        out.push(Cell { node, top: node, bytes: d.bytes(node), rect: r, at: r, depth: 0, up: NONE })
-    } else { fill(d, node, r, 0, NONE, matches, false, mut out) }
+    if d.worktrees && d.item_at(node).is_some() && d.bloat(node) == d.bytes(node) && (!recent_only || d.recent_bytes(node) > 0) {
+        let rec = d.recent_bytes(node)
+        let bytes = if recent_only { rec } else { d.bytes(node) }
+        let ratio = if rec == 0 || bytes == 0 { 0.0 } else { std.num.clamp((rec.to_f64() / bytes.to_f64()).to_f32(), 0.05, 1.0) }
+        out.push(Cell { node, top: node, bytes, rect: r, at: r, depth: 0, up: NONE, recent: ratio })
+    } else { fill(d, node, r, 0, NONE, matches, false, recent_only, mut out) }
     for i in 0..out.len() {
         out[i].rest = part_of(out[i].rect, frame(out, out[i].up, w, h, true))
         out[i].now = out[i].rest
@@ -141,8 +167,8 @@ pub fn frame(cs: Vec<Cell>, up: u32, w: f32, h: f32, at_rest: bool) -> ui.Rect {
 pub fn part_of(r: ui.Rect, whole: ui.Rect) -> ui.Rect { carry(r, whole, ui.Rect.new(0.0, 0.0, 1.0, 1.0)) }
 pub fn part_in(r: ui.Rect, whole: ui.Rect) -> ui.Rect { carry(r, ui.Rect.new(0.0, 0.0, 1.0, 1.0), whole) }
 
-priv fn fill(d: Disk, node: u32, area: ui.Rect, depth: u8, up: u32, matches: bool, detail: bool, mut out: Vec<Cell>) {
-    let ps = parts(d, node, area.w * area.h, matches)
+priv fn fill(d: Disk, node: u32, area: ui.Rect, depth: u8, up: u32, matches: bool, detail: bool, recent_only: bool, mut out: Vec<Cell>) {
+    let ps = parts(d, node, area.w * area.h, matches, recent_only)
     let sizes: Vec<f64> = []
     for p in ps { sizes.push(p.bytes.to_f64()) }
     let gap: f32 = if depth == 0 { 5.0 } else if depth == 1 { 3.0 } else { 2.0 }
@@ -151,7 +177,8 @@ priv fn fill(d: Disk, node: u32, area: ui.Rect, depth: u8, up: u32, matches: boo
         let x = crisp(rects[i].x + gap * 0.5)
         let y = crisp(rects[i].y + gap * 0.5)
         let r = ui.Rect.new(x, y, std.num.max(crisp(rects[i].x + rects[i].w - gap * 0.5) - x, 1.0), std.num.max(crisp(rects[i].y + rects[i].h - gap * 0.5) - y, 1.0))
-        let c = Cell { node: ps[i].node, top: ps[i].node, bytes: ps[i].bytes, rect: r, at: r, depth, up }
+        let rec_ratio = if ps[i].recent == 0 || ps[i].bytes == 0 { 0.0 } else { std.num.clamp((ps[i].recent.to_f64() / ps[i].bytes.to_f64()).to_f32(), 0.05, 1.0) }
+        let c = Cell { node: ps[i].node, top: ps[i].node, bytes: ps[i].bytes, rect: r, at: r, depth, up, recent: rec_ratio }
         let expand = if detail { c.node != REST && d.is_dir(c.node) && depth < 8 && r.w > 14.0 && r.h > 14.0 } else { d.opens(c.node) && r.w > 26.0 && r.h > 26.0 }
         if !expand { out.push(c); continue }
         c.head = r.w > 66.0 && r.h > 48.0
@@ -162,11 +189,11 @@ priv fn fill(d: Disk, node: u32, area: ui.Rect, depth: u8, up: u32, matches: boo
         // Below a selected cleanup item all bytes count. The disk keeps
         // match totals on the item and its ancestors only.
         let subset = matches && !(detail && d.item_at(c.node).is_some())
-        let inner = parts(d, c.node, room.w * room.h, subset)
-        while !detail && inner.len() == 1 && d.opens(inner[0].node) { c.node = inner[0].node; inner = parts(d, c.node, room.w * room.h, matches) }
+        let inner = parts(d, c.node, room.w * room.h, subset, recent_only)
+        while !detail && inner.len() == 1 && d.opens(inner[0].node) { c.node = inner[0].node; inner = parts(d, c.node, room.w * room.h, matches, recent_only) }
         c.group = detail && !inner.is_empty() || inner.len() > 1 || inner.len() == 1 && d.item_at(inner[0].node) is .Some(_)
         out.push(c)
-        if c.group { fill(d, c.node, room, depth + 1, (out.len() - 1).to_u32(), subset, detail, mut out) }
+        if c.group { fill(d, c.node, room, depth + 1, (out.len() - 1).to_u32(), subset, detail, recent_only, mut out) }
     }
 }
 
