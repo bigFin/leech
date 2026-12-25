@@ -23,6 +23,8 @@ fn Disk.can_trash(d: Disk, node: u32) -> bool {
         folder.role != MANAGED_DATA && !folder.incomplete && folder.dir && d.bloat(node) > 0
 }
 
+fn App.can_trash(a: App, node: u32) -> bool { !a.is_remote() && a.disk.can_trash(node) }
+
 fn App.bulk_size(a: App) -> u64 {
     let bytes: u64 = 0
     for node in a.bulk.nodes { bytes += a.disk.bytes(node) }
@@ -30,7 +32,7 @@ fn App.bulk_size(a: App) -> u64 {
 }
 
 fn App.toggle_folder(mut a: App, node: u32) {
-    if a.busy || a.reading || a.picked.is_some() || !a.disk.can_trash(node) { return }
+    if a.busy || a.reading || a.picked.is_some() || !a.can_trash(node) { return }
     a.armed = false
     a.note = ""
     a.bulk.review = false
@@ -41,10 +43,10 @@ fn App.toggle_folder(mut a: App, node: u32) {
 }
 
 fn App.move_folders(mut a: App) {
-    if a.busy || a.reading || !a.bulk.review || a.bulk.nodes.is_empty() { return }
+    if a.is_remote() || a.busy || a.reading || !a.bulk.review || a.bulk.nodes.is_empty() { return }
     // Validate the entire selection before queueing the first move.
     for node in a.bulk.nodes {
-        if !a.disk.can_trash(node) {
+        if !a.can_trash(node) {
             a.bulk = Bulk {}
             a.note = "Selection changed. Review the folders again."
             return

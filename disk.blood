@@ -75,16 +75,15 @@ pub fn Disk.new(root: str, now: u32) -> Disk {
 pub fn Disk.merge(mut d: Disk, move b: Batch) {
     d.late.push(move b)
     // A folder can arrive before its parent. It then waits for a later batch.
-    let left = d.late.len()
     loop {
         let again = std.mem.replace(mut d.late, [])
+        let progress = false
         for o in move again {
             let rest: Vec<Listed> = []
-            for l in o.listed { if !d.add_folder(o, l) { rest.push(l) } }
+            for l in o.listed { if d.add_folder(o, l) { progress = true } else { rest.push(l) } }
             if !rest.is_empty() { d.late.push(Batch { listed: move rest, ..move o }) }
         }
-        if d.late.is_empty() || d.late.len() == left { return }
-        left = d.late.len()
+        if d.late.is_empty() || !progress { return }
         continue()
     }
 }

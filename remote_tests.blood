@@ -1,0 +1,420 @@
+namespace leech
+
+priv fn parse_remote_spec(raw: str) -> std.Result<RemoteTarget, str> {
+    parse_remote_spec_with_bin(raw, "")
+}
+
+priv fn decode_stream_to_disk(payload: str) -> std.Result<(StreamHeader, Disk, str), str> {
+    let dec = StreamDecoder.new()
+    let d = Disk.new("", 0)
+    let ready = false
+    for line in payload.split("\n") {
+        let clean = if line.ends_with("\r") { line[0..line.len() - 1] } else { line }
+        let flush = dec.feed_line(clean)
+        if !dec.fatal.is_empty() { return .Err(dec.fatal.clone()) }
+        if dec.saw_header && !ready {
+            d = Disk.new(dec.header.root, dec.header.now)
+            d.nodes[0].role = if dec.header.project_root { PROJECT } else { SYSTEM }
+            ready = true
+        }
+        if flush && ready {
+            if dec.take_batch() is .Some(b) { d.merge(move b) }
+        }
+    }
+    if !dec.saw_header || !ready { return .Err("Remote stream had no LEECH-STREAM 1 header.") }
+    if !dec.saw_end { return .Err("Remote stream was truncated before END.") }
+    if dec.take_batch() is .Some(b) { d.merge(move b) }
+    d.finish()
+    .Ok((dec.header, move d, dec.summary_warning()))
+}
+
+test "remote target parser accepts valid ssh URIs, scp targets and IPv6 addresses" {
+    let a = parse_remote_spec("ssh://fin@server.example.com/var/log")
+    assert a is .Ok(t) && t.user == "fin" && t.host == "server.example.com" && t.port.is_none() && t.path == "/var/log" && t.bin == "leech"
+
+    let b = parse_remote_spec("host:/srv/data")
+    assert b is .Ok(t) && t.user == "" && t.host == "host" && t.port.is_none() && t.path == "/srv/data"
+
+    let c = parse_remote_spec("user@[::1]:2222/tmp")
+    assert c is .Ok(t) && t.user == "user" && t.host == "::1" && t.port == Option.Some(2222u16) && t.path == "/tmp"
+    assert c is .Ok(t) && t.host_label() == "[::1]:2222" && t.badge() == "Remote: [::1]:2222"
+
+    let d = parse_remote_spec("ssh://ops@[2001:db8::1]:2200/var/cache/apt")
+    assert d is .Ok(t) && t.user == "ops" && t.host == "2001:db8::1" && t.port == Option.Some(2200u16) && t.path == "/var/cache/apt"
+
+    let e = parse_remote_spec_with_bin("fin@my-box_1.lan:/home/fin/my project", "/opt/leech/bin/leech")
+    assert e is .Ok(t) && t.user == "fin" && t.host == "my-box_1.lan" && t.path == "/home/fin/my project" && t.bin == "/opt/leech/bin/leech"
+}
+
+test "remote target parser rejects option injection, metacharacters, empty hosts and relative paths" {
+    let rejected = [
+        "",
+        "-oProxyCommand=id:/tmp",
+        "ssh://-oProxyCommand=id/tmp",
+        "-baduser@server:/tmp",
+        "user@-badhost:/tmp",
+        "host name:/tmp",
+        "user @host:/tmp",
+        "host\n:/tmp",
+        "host:/tmp\necho hi",
+        "host\r:/tmp",
+        "`id`:/tmp",
+        "$$(id):/tmp",
+        "host;rm:/tmp",
+        "user|cat@host:/tmp",
+        ":/tmp",
+        "user@:/tmp",
+        "@host:/tmp",
+        "ssh:///tmp",
+        "ssh://user@/tmp",
+        "ssh://host",
+        "host:relative/path",
+        "host:tmp",
+        "host:",
+        "justhost",
+        "http://host/tmp",
+        "host:0/tmp",
+        "host:70000/tmp",
+        "user@[not-ipv6]:/tmp",
+        "user@[::1/tmp",
+        "host..example:/tmp",
+        "host-:/tmp",
+    ]
+    for spec in rejected {
+        assert parse_remote_spec(spec).is_err()
+    }
+    assert parse_remote_spec_with_bin("host:/tmp", "-oProxyCommand=id").is_err()
+    assert parse_remote_spec_with_bin("host:/tmp", "/bin/leech\nwhoami").is_err()
+}
+
+test "shell_quote safely escapes spaces, single quotes, unicode and shell expansions" {
+    assert shell_quote("/var/log") == "'/var/log'"
+    assert shell_quote("/var/log/my app") == "'/var/log/my app'"
+    assert shell_quote("/tmp/it's a 'test'") == "'/tmp/it'\\''s a '\\''test'\\'''"
+    assert shell_quote("/data/café/日本語") == "'/data/café/日本語'"
+    assert shell_quote("/tmp/$$HOME/$$(id)/`uname`") == "'/tmp/$$HOME/$$(id)/`uname`'"
+    assert shell_quote("") == "''"
+
+    let parsed = parse_remote_spec_with_bin("fin@[::1]:2222/tmp/it's $$HOME", "/opt/my leech/bin/leech")
+    assert parsed is .Ok(_)
+    if parsed is .Ok(target) {
+        let cmd = ssh_command(target)
+        assert cmd.program == "ssh"
+        assert cmd.args.contains("BatchMode=yes")
+        assert cmd.args.contains("ConnectTimeout=10")
+        assert cmd.args.contains("--")
+        assert cmd.args[cmd.args.len() - 2] == "::1"
+        assert cmd.args[cmd.args.len() - 1] == "'/opt/my leech/bin/leech' --stream-scan '/tmp/it'\\''s $$HOME'"
+    }
+}
+
+test "wire escaping preserves tabs, newlines, spaces, percent signs and raw bytes" {
+    let raw: Vec<u8> = [0x61, 0x20, 0x09, 0x0A, 0x0D, 0x25, 0xC3, 0xA9, 0xFF, 0x7A]
+    let encoded = std.bytes.Bytes.new()
+    push_wire_escaped(mut encoded, raw.view_of())
+    let text = encoded.to_str()?
+    assert text == "a%20%09%0A%0D%25%C3%A9%FFz"
+    assert !text.contains("\t") && !text.contains("\n") && !text.contains(" ")
+
+    let decoded = std.bytes.Bytes.new()
+    assert decode_wire_escaped(text, 256, mut decoded)
+    assert decoded.len() == raw.len()
+    for i in 0..raw.len() { assert decoded.byte(i) == raw[i] }
+
+    let bad = std.bytes.Bytes.new()
+    assert !decode_wire_escaped("abc%2", 256, mut bad)
+    assert !decode_wire_escaped("abc%ZZ", 256, mut bad)
+    assert !decode_wire_escaped("a b", 256, mut bad)
+    assert !decode_wire_escaped("a\tb", 256, mut bad)
+}
+
+test "stream_scan round-trips a real directory with identical totals, files and bloat classifications" {
+    provide { std.sys.Host, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-remote")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for path in [
+            "app/src/main.ts",
+            "app/node_modules/a/index.js",
+            "rustapp/target/artifact.bin",
+            "tricky/with space\tand%quote'café/blob.bin",
+            "photos/one.jpg",
+        ] { put("$root/$path")? }
+        std.sys.Fs.write("$root/app/package.json", [123, 125])?
+        std.sys.Fs.write("$root/rustapp/Cargo.toml", [91, 93])?
+        assert run_tool("ln", ["$root/photos/one.jpg", "$root/photos/hardlink.jpg"]) == ""
+        if std.os.linux() {
+            put("$root/.cargo/registry/src/pkg/crate.bin")?
+        }
+
+        let now = seconds_now()
+        let space = Space { total: 500_000_000_000, free: 120_000_000_000 }
+        let local = Disk.new(root, now)
+        local.nodes[0].role = PROJECT
+        let scan = Scan.new()
+        scan.linux_environment()
+        defer (move scan).close()
+        scope {
+            let reader = fork { scan.run(root) }
+            while scan.next() is .Some(b) { local.merge(move b) }
+            reader.join_ok()
+        }
+        local.finish()
+
+        let wire = provide { std.sys.Stdio.Capture } {
+            let code = run_stream_scan(StreamHeader { root: root.clone(), now, space, whole: false, project_root: true })
+            assert code == 0
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert wire.starts_with("LEECH-STREAM 1\t")
+        assert wire.contains("\nEND\t")
+
+        let decoded = decode_stream_to_disk(wire)
+        assert decoded is .Ok(_)
+        if decoded is .Ok((hdr, remote, _)) {
+            assert hdr.root == root && hdr.now == now && hdr.space.total == space.total && hdr.space.free == space.free && !hdr.whole && hdr.project_root
+            assert remote.files == local.files
+            assert remote.denied == local.denied
+            assert remote.bytes(0) == local.bytes(0)
+            assert remote.bloat(0) == local.bloat(0)
+            assert remote.items.len() == local.items.len()
+            for k in KINDS {
+                assert remote.sums[k.ix()].count == local.sums[k.ix()].count
+                assert remote.sums[k.ix()].bytes == local.sums[k.ix()].bytes
+            }
+            for i in 0..local.items.len() {
+                let loc_it = local.items[i]
+                let loc_path = local.below(loc_it.node)
+                let loc_bytes = local.bytes(loc_it.node)
+                let matched = for rem_it in remote.items {
+                    if remote.below(rem_it.node) == loc_path
+                        && rem_it.kind == loc_it.kind
+                        && rem_it.inspect_only == loc_it.inspect_only
+                        && remote.bytes(rem_it.node) == loc_bytes { break true }
+                } else { false }
+                assert matched
+            }
+            // Verify tricky filename survived escaping and decoding intact.
+            let found_tricky = false
+            for i in 1..remote.nodes.len() {
+                if remote.name(i.to_u32()) == "with space\tand%quote'café" { found_tricky = true }
+            }
+            assert found_tricky
+        }
+    }
+}
+
+test "stream decoder handles out-of-order folders, sparse IDs, cycles, malformed lines and truncation safely" {
+    // Out-of-order multi-level folders (grandchild arrives before child arrives before root) with
+    // sparse remote node IDs, a disconnected cycle (700 <-> 701), one malformed line, and a duplicate child.
+    let wire = "LEECH-STREAM 1\t/srv/data\t1000\t10000\t4000\t0\t1\n"
+    wire.push("F\t999999999\t5000000\t3\t920\t0\t0\t0\n")
+    wire.push("N\t999999999\t888888888\t1\t0\t0\tnode_modules\n")
+    wire.push("F\t888888888\t200\t1\t800\t4\t0\t0\n")
+    wire.push("N\t701\t700\t1\t0\t0\tcycle_b\n")
+    wire.push("F\t700\t999\t1\t900\t0\t0\t0\n")
+    wire.push("N\t700\t701\t1\t0\t0\tcycle_a\n")
+    wire.push("F\t701\t999\t1\t900\t0\t0\t0\n")
+    wire.push("BAD\tgarbage\tline\n")
+    wire.push("N\t888888888\t0\t1\t0\t0\tapp\n")
+    wire.push("N\t888888888\t0\t1\t0\t0\tduplicate_ignored\n")
+    wire.push("F\t0\t100\t1\t950\t0\t0\t0\n")
+    wire.push("B\n")
+    wire.push("END\t5000300\t5\t0\t0\t-\n")
+
+    let res = decode_stream_to_disk(wire)
+    assert res is .Ok(_)
+    if res is .Ok((hdr, d, warn)) {
+        assert hdr.root == "/srv/data" && hdr.space.total == 10000 && hdr.space.free == 4000
+        assert d.nodes.len() == 3 // densely remapped (root, app, node_modules); cycle dropped!
+        // Strict parent < child ordering invariant required by Disk.finish() reverse walk.
+        for i in 1..d.nodes.len() { assert d.nodes[i].parent.to_u64() < i }
+        assert d.bytes(0) == 5_000_300 && d.files == 5
+        assert d.items.len() == 1 && d.items[0].kind == .Node && d.bloat(0) == 5_000_000
+        assert warn.contains("malformed")
+    }
+
+    // Truncated stream (missing END) must fail deterministically.
+    assert decode_stream_to_disk("LEECH-STREAM 1\t/srv\t1\t0\t0\t0\t1\nF\t0\t0\t0\t0\t0\t0\t0\n").is_err()
+    // Missing header must fail deterministically.
+    assert decode_stream_to_disk("Welcome to Ubuntu!\nF\t0\t0\t0\t0\t0\t0\t0\nEND\t0\t0\t0\t0\t-\n").is_err()
+}
+
+test "remote mode disables all local destructive actions and resets cleanly when returning local" {
+    let d = Disk.new("/srv/app", 1000)
+    let root_batch = Batch.new()
+    root_batch.add_kid(1, std.bytes.of_str("f1").view_of(), true, 0, 0)
+    root_batch.add_kid(2, std.bytes.of_str("wt2").view_of(), true, 0, 0)
+    root_batch.listed.push(Listed { id: 0, loose: 0, files: 0, newest: 0, marks: 0, kids_at: 0, kids_end: 2, links_at: 0 })
+    d.merge(move root_batch)
+    d.merge(one(1, NONE, 5_000_000))
+    let wt = one(2, NONE, 8_000_000)
+    wt.listed[0].marks = GIT | LINKED
+    d.merge(move wt)
+    d.nodes[1].role = BLOAT
+    d.items.push(Item { node: 1, kind: .Node })
+    d.owner.insert(1, 0)
+
+    let spec = parse_remote_spec("fin@prod.example.com:/srv/app")
+    assert spec is .Ok(_)
+    let target = match move spec { .Ok(t) => t, .Err(_) => RemoteTarget {} }
+    let a = App {
+        place: target.display(), home: "/home/fin", local_root: "/home/fin/work"
+        disk: move d, remote_target: target.display(), remote_spec: .Some(move target)
+    }
+    a.resize(1280.0, 800.0)
+    a.grew(false)
+
+    // Pick bloat folder: Trash, Bulk Trash, Reveal and OpenFolder must all be blocked.
+    a.act(.Pick(1))
+    assert a.picked == Option.Some(1u32) && !a.can_trash(1)
+    a.act(.Drain)
+    assert !a.armed && a.jobs.is_empty()
+    a.act(.Reveal)
+    a.act(.OpenFolder)
+    assert a.jobs.is_empty()
+    a.picked = .None
+    a.act(.ToggleFolder(1))
+    assert a.bulk.nodes.is_empty()
+    a.bulk.nodes = [1]
+    a.act(.ReviewBulk)
+    assert !a.bulk.review
+    a.bulk.review = true
+    a.act(.MoveBulk)
+    assert !a.busy && a.jobs.is_empty()
+
+    // Git worktree local check must also be blocked in remote mode.
+    a.act(.Trees(true))
+    a.act(.Pick(2))
+    a.act(.CheckTree(false))
+    a.act(.CheckTree(true))
+    assert !a.busy && a.jobs.is_empty()
+
+    // In-memory drill-down and search work locally with zero jobs queued.
+    a.act(.Trees(false))
+    a.act(.Search("f1"))
+    assert a.results.len() == 1 && a.jobs.is_empty()
+    a.act(.ResetFilters)
+    a.act(.Go(1))
+    assert a.focus == 1 && a.jobs.is_empty()
+    a.act(.Go(0))
+    assert a.focus == 0 && a.jobs.is_empty()
+
+    // Render remote map, remote inspector card and Remote sheet headlessly to ensure clean UI layout.
+    a.act(.Pick(1))
+    let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    a.act(.OpenRemote)
+    assert a.remote_open && a.remote_input == "fin@prod.example.com:/srv/app"
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    a.act(.RemoteInput("-oProxyCommand=evil:/tmp"))
+    a.act(.ConnectRemote)
+    assert a.remote_open && !a.remote_error.is_empty() && a.jobs.is_empty()
+    a.act(.CloseRemote)
+    assert !a.remote_open && a.remote_error == ""
+    assert a.remote_badge() == "Remote: prod.example.com"
+    a.nav_note = "SSH (prod.example.com): Connection refused"
+    a.act(.DismissNavigation)
+    assert a.nav_note == ""
+
+    // Returning to a local folder resets remote mode and restores local cleanup capability.
+    a.take(.Navigated(.Ready { path: "/home/fin/work", space: Space { total: 1000, free: 500 }, whole: false, now: 1001 }))
+    assert a.remote_target == "" && a.remote_spec.is_none() && !a.is_remote()
+    assert a.disk.root == "/home/fin/work" && a.place == "~/work" && a.jobs.len() == 1 && a.jobs[0] is .Scan
+
+    // Connecting from sheet starts remote scan; disconnecting returns to local cleanly.
+    a.jobs.clear()
+    a.reading = false
+    a.busy = false
+    a.act(.OpenRemote)
+    a.act(.RemoteInput("ops@db.internal:/var/lib"))
+    a.act(.RemoteBinInput("/usr/local/bin/leech"))
+    a.act(.ConnectRemote)
+    assert !a.remote_open && a.is_remote() && a.remote_target == "ops@db.internal:/var/lib"
+    assert a.jobs.len() == 1 && a.jobs[0] is .Scan
+    a.jobs.clear()
+    a.act(.DisconnectRemote)
+    assert !a.is_remote() && a.remote_target == "" && a.remote_spec.is_none()
+    assert a.disk.root == "/home/fin/work" && a.jobs.len() == 1 && a.jobs[0] is .Scan
+}
+
+test "format_ssh_failure reports missing remote leech binary clearly" {
+    let target = RemoteTarget { host: "srv.example.com", path: "/var/log", bin: "leech" }
+    let missing = format_ssh_failure(target, .Code { code: 127 }, "bash: line 1: leech: command not found\n", false, "")
+    assert missing.contains("does not have 'leech' installed")
+    let denied = format_ssh_failure(target, .Code { code: 255 }, "Permission denied (publickey).\n", false, "")
+    assert denied.contains("Permission denied")
+}
+
+test "RemoteScan streams subprocess output, handles missing binary errors and cancels promptly" {
+    if !std.os.linux() && std.os.target_os() != 1 { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let target = RemoteTarget { user: "fin", host: "srv.example.com", path: "/srv/app", bin: "leech" }
+
+        // 1. Happy path: real subprocess streaming LEECH-STREAM 1 into App via RemoteScan.merge_into.
+        let app = App {
+            place: target.display(), home: "/home/fin", local_root: "/home/fin"
+            disk: Disk.new("/srv/app", 1000), remote_target: target.display(), remote_spec: .Some(target.clone())
+            reading: true, busy: true
+        }
+        app.resize(1280.0, 800.0)
+        let ok_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut ok_cmd, "-c")
+        std.sys.arg(mut ok_cmd, "printf 'LEECH-STREAM 1\\t/srv/app\\t1000\\t500000\\t100000\\t0\\t1\\nN\\t1\\t0\\t1\\t0\\t0\\tnode_modules\\nF\\t0\\t100\\t1\\t950\\t4\\t0\\t0\\nF\\t1\\t4000000\\t2\\t960\\t0\\t0\\t0\\nB\\nEND\\t4000100\\t3\\t0\\t0\\t-\\n'")
+        let remote_ok = RemoteScan.new()
+        defer (move remote_ok).close()
+        scope {
+            let reader = fork { remote_ok.run_command(target.clone(), ok_cmd) }
+            while remote_ok.merge_into(mut app, 50_000_000) {}
+            reader.join_ok()
+        }
+        app.grew(false)
+        assert app.nav_note == "" && !app.reading && !app.busy
+        assert app.space.total == 500_000 && app.space.free == 100_000
+        assert app.disk.bytes(0) == 4_000_100 && app.disk.bloat(0) == 4_000_000
+        assert app.disk.items.len() == 1 && app.disk.items[0].kind == .Node
+
+        // 2. Failure path: exit 127 surfaces clear remote-binary guidance in app.nav_note.
+        let fail_app = App {
+            place: target.display(), home: "/home/fin", local_root: "/home/fin"
+            disk: Disk.new("/srv/app", 1000), remote_target: target.display(), remote_spec: .Some(target.clone())
+            reading: true, busy: true
+        }
+        fail_app.resize(1280.0, 800.0)
+        let fail_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut fail_cmd, "-c")
+        std.sys.arg(mut fail_cmd, "echo 'bash: line 1: leech: command not found' >&2; exit 127")
+        let remote_fail = RemoteScan.new()
+        defer (move remote_fail).close()
+        scope {
+            let reader = fork { remote_fail.run_command(target.clone(), fail_cmd) }
+            while remote_fail.merge_into(mut fail_app, 50_000_000) {}
+            reader.join_ok()
+        }
+        assert !fail_app.reading && !fail_app.busy && fail_app.nav_note.contains("does not have 'leech' installed")
+
+        // 3. Cancellation path: wait for header event, then abort a hanging subprocess promptly.
+        let cancel_app = App {
+            place: target.display(), home: "/home/fin", local_root: "/home/fin"
+            disk: Disk.new("/srv/app", 0), remote_target: target.display(), remote_spec: .Some(target.clone())
+            reading: true, busy: true
+        }
+        cancel_app.resize(1280.0, 800.0)
+        let hang_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut hang_cmd, "-c")
+        std.sys.arg(mut hang_cmd, "printf 'LEECH-STREAM 1\\t/srv/app\\t1234\\t0\\t0\\t0\\t1\\n'; sleep 10")
+        let remote_cancel = RemoteScan.new()
+        defer (move remote_cancel).close()
+        let start = std.perf.now_ns()
+        scope {
+            let reader = fork { remote_cancel.run_command(target, hang_cmd) }
+            while cancel_app.disk.now != 1234 && remote_cancel.merge_into(mut cancel_app, 50_000_000) {}
+            assert cancel_app.disk.now == 1234
+            remote_cancel.cancel()
+            reader.join_ok()
+        }
+        let elapsed_ms = (std.perf.now_ns() - start) / 1_000_000
+        assert elapsed_ms < 2_000
+    }
+}

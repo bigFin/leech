@@ -1,0 +1,1020 @@
+/// Remote server scanning over SSH with a line-oriented streaming wire protocol.
+namespace leech
+
+pub const STREAM_MAGIC: str = "LEECH-STREAM 1"
+
+/// Hard bounds to keep untrusted or corrupted remote streams deterministic and memory-safe.
+priv const MAX_LINE_BYTES: u64 = 65_536
+priv const MAX_NAME_BYTES: u64 = 4_096
+priv const MAX_STREAM_NODES: u64 = 4_000_000
+priv const MAX_STREAM_LINES: u64 = 16_000_000
+priv const MAX_FOLDER_KIDS: u64 = 1_000_000
+priv const MAX_STREAM_LINKS: u64 = 4_000_000
+priv const MAX_MALFORMED_LINES: u64 = 64
+priv const MAX_STDERR_BYTES: u64 = 8_192
+priv const BATCH_FLUSH_FOLDERS: u64 = 64
+
+/// Validated SSH destination and remote scan target.
+pub struct RemoteTarget {
+    user: str = ""
+    host: str = ""
+    port: Option<u16> = .None
+    path: str = ""
+    bin: str = "leech"
+}
+
+pub fn RemoteTarget.host_label(t: RemoteTarget) -> str {
+    let host = if t.host.contains(":") { "[${t.host}]" } else { t.host.clone() }
+    if t.port is .Some(p) { "$host:$p" } else { host }
+}
+
+pub fn RemoteTarget.display(t: RemoteTarget) -> str {
+    let host = t.host_label()
+    let prefix = if t.user.is_empty() { host } else { "${t.user}@$host" }
+    if t.port.is_some() { "$prefix${t.path}" } else { "$prefix:${t.path}" }
+}
+
+pub fn RemoteTarget.badge(t: RemoteTarget) -> str { "Remote: ${t.host_label()}" }
+
+/// Parses `ssh://[user@]host[:port]/path`, `[user@]host:/path`, or `[user@]host:port/path`
+/// (including bracketed IPv6 hosts such as `user@[::1]:2222/tmp`). Rejects option injection,
+/// relative paths, control characters, whitespace, and shell metacharacters in user/host.
+pub fn parse_remote_spec_with_bin(raw: str, raw_bin: str) -> std.Result<RemoteTarget, str> {
+    if raw.is_empty() { return .Err("Enter a remote target like user@host:/path.") }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0 || b == '\n' || b == '\r' || b == '\t' {
+            return .Err("Remote target cannot contain control characters or newlines.")
+        }
+    }
+    let bin = raw_bin.trim()
+    if !bin.is_empty() {
+        if validate_remote_bin(bin) is .Err(problem) { return .Err(problem) }
+    }
+    let final_bin = if bin.is_empty() { "leech" } else { bin }
+    if raw.starts_with("ssh://") {
+        return parse_ssh_uri(raw[6..raw.len()], final_bin)
+    }
+    if raw.contains("://") {
+        return .Err("Unsupported scheme. Use ssh://[user@]host/path or [user@]host:/path.")
+    }
+    parse_scp_target(raw, final_bin)
+}
+
+priv fn validate_remote_bin(bin: str) -> std.Result<(), str> {
+    if bin.starts_with("-") { return .Err("Remote binary path cannot start with '-'.") }
+    for i in 0..bin.len() {
+        let b = bin.byte(i)
+        if b < 0x20 || b == 0x7F { return .Err("Remote binary path cannot contain control characters.") }
+    }
+    .Ok(())
+}
+
+priv fn parse_ssh_uri(rest: str, bin: str) -> std.Result<RemoteTarget, str> {
+    let slash = try { rest.find("/")? } catch { NotFound {} => return .Err("Remote target must include an absolute path starting with '/'.") }
+    let authority = rest[0..slash].clone()
+    let path = rest[slash..rest.len()].clone()
+    let (user, host, port) = match parse_authority(authority) {
+        .Ok(parts) => parts
+        .Err(problem) => return .Err(problem)
+    }
+    if validate_remote_path(path) is .Err(problem) { return .Err(problem) }
+    .Ok(RemoteTarget { user, host, port, path, bin: bin.clone() })
+}
+
+priv fn parse_scp_target(raw: str, bin: str) -> std.Result<RemoteTarget, str> {
+    // Separate optional `user@` first so `@` inside paths does not confuse authority parsing.
+    let user = ""
+    let after_user = raw.clone()
+    let colon_or_slash: u64 = raw.len()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == ':' || b == '/' { colon_or_slash = i; break }
+    }
+    let at_pos: Option<u64> = .None
+    for i in 0..colon_or_slash {
+        if raw.byte(i) == '@' { at_pos = .Some(i); break }
+    }
+    if at_pos is .Some(at) {
+        user = raw[0..at].clone()
+        if validate_user(user) is .Err(problem) { return .Err(problem) }
+        after_user = raw[at + 1..raw.len()].clone()
+    }
+    let (host, rest) = if after_user.starts_with("[") {
+        let close = try { after_user.find("]")? } catch { NotFound {} => return .Err("Unclosed IPv6 bracket in host.") }
+        let ipv6 = after_user[1..close].clone()
+        if validate_ipv6(ipv6) is .Err(problem) { return .Err(problem) }
+        let tail = after_user[close + 1..after_user.len()]
+        if !tail.starts_with(":") { return .Err("Expected ':/path' or ':port/path' after IPv6 host.") }
+        (ipv6, tail[1..tail.len()].clone())
+    } else {
+        let colon = try { after_user.find(":")? } catch { NotFound {} => return .Err("Expected [user@]host:/path or ssh://[user@]host/path.") }
+        let h = after_user[0..colon].clone()
+        if validate_hostname(h) is .Err(problem) { return .Err(problem) }
+        (h, after_user[colon + 1..after_user.len()].clone())
+    }
+    if rest.is_empty() { return .Err("Remote target must include an absolute path starting with '/'.") }
+    let (port, path): (Option<u16>, str) = if rest.starts_with("/") {
+        (.None, rest.clone())
+    } else {
+        let slash = try { rest.find("/")? } catch { NotFound {} => return .Err("Remote path must be absolute (start with '/').") }
+        let p = match parse_port(rest[0..slash]) {
+            .Ok(v) => v
+            .Err(_) => return .Err("Remote path must be absolute (start with '/') or specify a valid numeric port before '/'.")
+        }
+        (.Some(p), rest[slash..rest.len()].clone())
+    }
+    if validate_remote_path(path) is .Err(problem) { return .Err(problem) }
+    .Ok(RemoteTarget { user, host, port, path, bin: bin.clone() })
+}
+
+priv fn parse_authority(authority: str) -> std.Result<(str, str, Option<u16>), str> {
+    if authority.is_empty() { return .Err("Remote host cannot be empty.") }
+    let user = ""
+    let host_port = authority
+    let at_pos: Option<u64> = try { .Some(authority.find("@")?) } catch { NotFound {} => .None }
+    if at_pos is .Some(at) {
+        user = authority[0..at].clone()
+        if validate_user(user) is .Err(problem) { return .Err(problem) }
+        host_port = authority[at + 1..authority.len()]
+    }
+    if host_port.is_empty() { return .Err("Remote host cannot be empty.") }
+    if host_port.starts_with("[") {
+        let close = try { host_port.find("]")? } catch { NotFound {} => return .Err("Unclosed IPv6 bracket in host.") }
+        let ipv6 = host_port[1..close].clone()
+        if validate_ipv6(ipv6) is .Err(problem) { return .Err(problem) }
+        let tail = host_port[close + 1..host_port.len()]
+        if tail.is_empty() { return .Ok((user, ipv6, .None)) }
+        if !tail.starts_with(":") { return .Err("Unexpected characters after IPv6 host.") }
+        let port = match parse_port(tail[1..tail.len()]) {
+            .Ok(p) => p
+            .Err(problem) => return .Err(problem)
+        }
+        return .Ok((user, ipv6, .Some(port)))
+    }
+    let colon: Option<u64> = try { .Some(host_port.find(":")?) } catch { NotFound {} => .None }
+    if colon is .Some(c) {
+        let host = host_port[0..c].clone()
+        let port_str = host_port[c + 1..host_port.len()]
+        if validate_hostname(host) is .Err(problem) { return .Err(problem) }
+        let port = match parse_port(port_str) {
+            .Ok(p) => p
+            .Err(problem) => return .Err(problem)
+        }
+        return .Ok((user, host, .Some(port)))
+    }
+    if validate_hostname(host_port) is .Err(problem) { return .Err(problem) }
+    .Ok((user, host_port.clone(), .None))
+}
+
+priv fn validate_user(user: str) -> std.Result<(), str> {
+    if user.is_empty() || user.len() > 64 { return .Err("Remote username must be 1 to 64 characters.") }
+    let first = user.byte(0)
+    if first == '-' { return .Err("Remote username cannot start with '-'.") }
+    if !std.text.is_ascii_alnum(first) && first != '_' {
+        return .Err("Remote username must start with a letter, digit, or '_'.")
+    }
+    for i in 1..user.len() {
+        let b = user.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' {
+            return .Err("Remote username contains an invalid character.")
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_hostname(host: str) -> std.Result<(), str> {
+    if host.is_empty() || host.len() > 253 { return .Err("Remote host cannot be empty or longer than 253 characters.") }
+    let first = host.byte(0)
+    if first == '-' { return .Err("Remote host cannot start with '-'.") }
+    if !std.text.is_ascii_alnum(first) { return .Err("Remote host must start with a letter or digit.") }
+    let last = host.byte(host.len() - 1)
+    if last == '-' || last == '.' { return .Err("Remote host cannot end with '-' or '.'.") }
+    let prev_dot = false
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == '.' {
+            if prev_dot { return .Err("Remote host cannot contain empty labels ('..').") }
+            prev_dot = true
+            continue
+        }
+        prev_dot = false
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' {
+            return .Err("Remote host contains an invalid character.")
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_ipv6(addr: str) -> std.Result<(), str> {
+    if addr.is_empty() || addr.len() > 64 { return .Err("Invalid IPv6 host address.") }
+    if addr.starts_with("-") { return .Err("Remote host cannot start with '-'.") }
+    let has_colon = false
+    for i in 0..addr.len() {
+        let b = addr.byte(i)
+        if b == ':' { has_colon = true; continue }
+        if b == '.' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') { continue }
+        return .Err("IPv6 host contains an invalid character.")
+    }
+    if !has_colon { return .Err("Bracketed host must be a valid IPv6 address.") }
+    .Ok(())
+}
+
+priv fn parse_port(raw: str) -> std.Result<u16, str> {
+    if raw.is_empty() || raw.len() > 5 { return .Err("SSH port must be a number from 1 to 65535.") }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .Err("SSH port must contain only digits.") }
+    }
+    let val = try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if val < 1 || val > 65535 { return .Err("SSH port must be between 1 and 65535.") }
+    .Ok(val.to_u16())
+}
+
+priv fn validate_remote_path(path: str) -> std.Result<(), str> {
+    if path.is_empty() || !path.starts_with("/") {
+        return .Err("Remote path must be an absolute path starting with '/'.")
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 0 || b == '\n' || b == '\r' { return .Err("Remote path cannot contain NUL or newline characters.") }
+    }
+    .Ok(())
+}
+
+/// POSIX single-quote shell escaping: wraps in `'...'` and replaces `'` with `'\''`.
+pub fn shell_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('\'')
+    let raw: [u8] = s
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b == '\'' { out.push_str("'\\''") } else { out.push_byte(b) }
+    }
+    out.push_byte('\'')
+    try { out.to_str()? } catch { std.Malformed { .. } => "''" }
+}
+
+/// Builds the direct `ssh` command (never via local `sh -c`) for streaming a remote scan.
+pub fn ssh_command(target: RemoteTarget) -> std.sys.Command {
+    let cmd = std.sys.command("ssh")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "BatchMode=yes")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "ConnectTimeout=10")
+    if target.port is .Some(p) {
+        std.sys.arg(mut cmd, "-p")
+        std.sys.arg(mut cmd, "$p")
+    }
+    if !target.user.is_empty() {
+        std.sys.arg(mut cmd, "-l")
+        std.sys.arg(mut cmd, target.user)
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, target.host)
+    let bin = if target.bin.is_empty() { "leech" } else { target.bin }
+    std.sys.arg(mut cmd, "${shell_quote(bin)} --stream-scan ${shell_quote(target.path)}")
+    cmd
+}
+
+/// Escapes raw bytes into pure printable ASCII with no whitespace, tabs, newlines, or `%`.
+pub fn push_wire_escaped(mut out: std.bytes.Bytes, raw: [u8]) {
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b <= 0x20 || b >= 0x7F || b == '%' {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0F).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Decodes a wire-escaped token into raw bytes. Rejects control chars, whitespace, and bad `%XX`.
+pub fn decode_wire_escaped(encoded: [u8], max_out: u64, mut out: std.bytes.Bytes) -> bool {
+    let i: u64 = 0
+    let start = out.len()
+    while i < encoded.len {
+        if out.len() - start >= max_out { return false }
+        let b = encoded[i]
+        if b == '%' {
+            if i + 2 >= encoded.len { return false }
+            let .Some(hi) = std.enc.hex_nibble(encoded[i + 1]) else { return false }
+            let .Some(lo) = std.enc.hex_nibble(encoded[i + 2]) else { return false }
+            out.push_byte((hi << 4) | lo)
+            i += 3
+        } else if b <= 0x20 || b >= 0x7F {
+            return false
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn decode_wire_str(encoded: str, max_out: u64) -> Option<str> {
+    let buf = std.bytes.Bytes.with_capacity(encoded.len())
+    if !decode_wire_escaped(encoded, max_out, mut buf) { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+/// Parsed metadata from the `LEECH-STREAM 1` header line.
+pub struct StreamHeader {
+    root: str = ""
+    now: u32 = 0
+    space: Space = Space {}
+    whole: bool = false
+    project_root: bool = true
+}
+
+/// Summary totals tracked while emitting `--stream-scan`.
+pub struct StreamStats {
+    total_bytes: u64 = 0
+    total_files: u64 = 0
+    denied: u64 = 0
+    skipped: u64 = 0
+    counted: std.Set<u64> = std.Set.new()
+}
+
+pub fn encode_stream_header(hdr: StreamHeader, mut out: std.bytes.Bytes) {
+    out.push_str(STREAM_MAGIC)
+    out.push_byte('\t')
+    push_wire_escaped(mut out, hdr.root)
+    out.push_byte('\t')
+    out.push_u64(hdr.now.to_u64())
+    out.push_byte('\t')
+    out.push_u64(hdr.space.total)
+    out.push_byte('\t')
+    out.push_u64(hdr.space.free)
+    out.push_byte('\t')
+    out.push_byte(if hdr.whole { '1' } else { '0' })
+    out.push_byte('\t')
+    out.push_byte(if hdr.project_root { '1' } else { '0' })
+    out.push_byte('\n')
+}
+
+/// Encodes one scanner `Batch` into tab-separated `N`, `L`, `F`, and `B` wire lines.
+pub fn encode_stream_batch(b: Batch, mut out: std.bytes.Bytes, mut stats: StreamStats) {
+    for l in b.listed {
+        stats.total_bytes += l.loose
+        stats.total_files += l.files.to_u64()
+        if l.denied { stats.denied += 1 }
+        if l.skipped { stats.skipped += 1 }
+        for k in l.kids_at.to_u64()..l.kids_end.to_u64() {
+            let kid = b.kids[k]
+            stats.total_bytes += kid.bytes
+            out.push_str("N\t")
+            out.push_u64(kid.id.to_u64())
+            out.push_byte('\t')
+            out.push_u64(l.id.to_u64())
+            out.push_byte('\t')
+            out.push_byte(if kid.dir { '1' } else { '0' })
+            out.push_byte('\t')
+            out.push_u64(kid.bytes)
+            out.push_byte('\t')
+            out.push_u64(kid.newest.to_u64())
+            out.push_byte('\t')
+            let name = b.names.view_range(kid.name_at.to_u64(), kid.name_at.to_u64() + kid.name_len.to_u64())
+            push_wire_escaped(mut out, name)
+            out.push_byte('\n')
+        }
+        for k in l.links_at.to_u64()..l.links_end.to_u64() {
+            let link = b.links[k]
+            if stats.counted.insert(link.shared) { stats.total_bytes += link.bytes }
+            out.push_str("L\t")
+            out.push_u64(l.id.to_u64())
+            out.push_byte('\t')
+            out.push_u64(link.shared)
+            out.push_byte('\t')
+            out.push_u64(link.id.to_u64())
+            out.push_byte('\t')
+            out.push_u64(link.bytes)
+            out.push_byte('\n')
+        }
+        let flags: u64 = (if l.denied { 1 } else { 0 }) | (if l.skipped { 2 } else { 0 })
+        out.push_str("F\t")
+        out.push_u64(l.id.to_u64())
+        out.push_byte('\t')
+        out.push_u64(l.loose)
+        out.push_byte('\t')
+        out.push_u64(l.files.to_u64())
+        out.push_byte('\t')
+        out.push_u64(l.newest.to_u64())
+        out.push_byte('\t')
+        out.push_u64(l.marks.to_u64())
+        out.push_byte('\t')
+        out.push_u64(flags)
+        out.push_byte('\t')
+        out.push_u64(l.cleanup.to_u64())
+        out.push_byte('\n')
+    }
+    if !b.listed.is_empty() { out.push_str("B\n") }
+}
+
+pub fn encode_stream_end(stats: StreamStats, mut out: std.bytes.Bytes) {
+    let warnings = ""
+    if stats.denied > 0 { warnings.push("${stats.denied} private folders") }
+    if stats.skipped > 0 {
+        if !warnings.is_empty() { warnings.push("; ") }
+        warnings.push("${stats.skipped} skipped mounts or cloud entries")
+    }
+    out.push_str("END\t")
+    out.push_u64(stats.total_bytes)
+    out.push_byte('\t')
+    out.push_u64(stats.total_files)
+    out.push_byte('\t')
+    out.push_u64(stats.denied)
+    out.push_byte('\t')
+    out.push_u64(stats.skipped)
+    out.push_byte('\t')
+    if warnings.is_empty() { out.push_byte('-') } else { push_wire_escaped(mut out, warnings) }
+    out.push_byte('\n')
+}
+
+/// Runs a headless scan of `hdr.root` and streams the `LEECH-STREAM 1` wire protocol to stdout.
+pub fn run_stream_scan(hdr: StreamHeader) -> u8 needs { std.sys.Env, std.tasks.Tasks, std.os.Libc, Folder, std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    encode_stream_header(hdr, mut out)
+    try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => return 1 }
+
+    let scan = Scan.new()
+    scan.linux_environment()
+    defer (move scan).close()
+    let scan_root = real_root(hdr.root)
+    let stats = StreamStats {}
+    let failed = false
+    scope {
+        let reader = fork { scan.run(scan_root) }
+        while scan.next() is .Some(b) {
+            out.clear()
+            encode_stream_batch(b, mut out, mut stats)
+            if out.is_empty() { continue }
+            let ok = try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            if !ok {
+                failed = true
+                scan.cancel()
+                break
+            }
+        }
+        reader.join_ok()
+    }
+    if failed { return 1 }
+    out.clear()
+    encode_stream_end(stats, mut out)
+    try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+@derive(Copy) priv struct RawKid {
+    remote_id: u32
+    name_at: u32
+    name_len: u16
+    dir: bool
+    bytes: u64
+    newest: u32
+}
+
+@derive(Copy) priv struct RawLink {
+    shared: u64
+    remote_target: u32
+    bytes: u64
+}
+
+priv struct RawFolder {
+    remote_id: u32
+    loose: u64
+    files: u32
+    newest: u32
+    marks: u16
+    denied: bool
+    skipped: bool
+    cleanup: u8
+    kids: Vec<RawKid> = []
+    links: Vec<RawLink> = []
+    names: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Stateful, bounded, deterministic parser for `LEECH-STREAM 1`.
+/// Remaps remote node IDs to dense local IDs (`0..=N`) in strict parent-before-child order
+/// and enforces tree invariants so a corrupted or hostile remote cannot OOM or create cycles in `Disk`.
+pub struct StreamDecoder {
+    saw_header: bool = false
+    saw_end: bool = false
+    header: StreamHeader = StreamHeader {}
+    end_bytes: u64 = 0
+    end_files: u64 = 0
+    end_denied: u64 = 0
+    end_skipped: u64 = 0
+    end_warnings: str = ""
+    malformed: u64 = 0
+    lines: u64 = 0
+    links_seen: u64 = 0
+    deferred_kids: u64 = 0
+    fatal: str = ""
+    next_local: u32 = 1
+    id_map: std.Map<u32, u32> = std.Map.new()
+    claimed_kids: std.Set<u32> = std.Set.new()
+    seen_folders: std.Set<u32> = std.Set.new()
+    pending_parent: Option<u32> = .None
+    pending_kids: Vec<RawKid> = []
+    pending_links: Vec<RawLink> = []
+    pending_names: std.bytes.Bytes = std.bytes.Bytes.new()
+    deferred: std.Map<u32, RawFolder> = std.Map.new()
+    batch: Batch = Batch.new()
+}
+
+pub fn StreamDecoder.new() -> StreamDecoder {
+    let dec = StreamDecoder {}
+    dec.id_map.insert(0, 0)
+    dec
+}
+
+priv fn StreamDecoder.alloc_local(mut dec: StreamDecoder, remote_id: u32) -> Option<u32> {
+    if remote_id == 0 { return .Some(0) }
+    if dec.id_map.lookup(remote_id) is .Some(local) { return .Some(local) }
+    if dec.next_local.to_u64() >= MAX_STREAM_NODES {
+        dec.fatal = "Remote stream exceeded node limit."
+        return .None
+    }
+    let local = dec.next_local
+    dec.next_local += 1
+    dec.id_map.insert(remote_id, local)
+    .Some(local)
+}
+
+priv fn StreamDecoder.drop_pending(mut dec: StreamDecoder) {
+    dec.pending_kids.clear()
+    dec.pending_links.clear()
+    dec.pending_names.clear()
+    dec.pending_parent = .None
+}
+
+priv fn StreamDecoder.emit_folder(mut dec: StreamDecoder, local_id: u32, move folder: RawFolder) {
+    let ready: Vec<(u32, RawFolder)> = [(local_id, move folder)]
+    while !ready.is_empty() {
+        let (cur_local, cur) = try { ready.pop()? } catch { NotFound {} => break }
+        let kids_at = dec.batch.kids.len().to_u32()
+        let links_at = dec.batch.links.len().to_u32()
+        for kid in cur.kids {
+            let .Some(kid_local) = dec.alloc_local(kid.remote_id) else { return }
+            let name_at = dec.batch.names.len().to_u32()
+            dec.batch.names.push_bytes(cur.names.view_range(kid.name_at.to_u64(), kid.name_at.to_u64() + kid.name_len.to_u64()))
+            dec.batch.kids.push(Kid {
+                id: kid_local, name_at, name_len: kid.name_len
+                dir: kid.dir, bytes: kid.bytes, newest: kid.newest
+            })
+            if dec.deferred.remove(kid.remote_id) is .Some(waiting) {
+                dec.deferred_kids = dec.deferred_kids.saturating_sub(waiting.kids.len())
+                ready.push((kid_local, move waiting))
+            }
+        }
+        for link in cur.links {
+            if dec.id_map.lookup(link.remote_target) is .Some(target_local) {
+                dec.batch.links.push(Link { shared: link.shared, id: target_local, bytes: link.bytes })
+            } else {
+                dec.record_malformed("Hardlink referenced unknown target node.")
+            }
+        }
+        dec.batch.listed.push(Listed {
+            id: cur_local, loose: cur.loose, files: cur.files, newest: cur.newest, marks: cur.marks
+            kids_at, kids_end: dec.batch.kids.len().to_u32()
+            links_at, links_end: dec.batch.links.len().to_u32()
+            denied: cur.denied, skipped: cur.skipped, cleanup: cur.cleanup
+        })
+    }
+}
+
+priv fn StreamDecoder.record_malformed(mut dec: StreamDecoder, reason: str) {
+    dec.malformed += 1
+    if dec.malformed > MAX_MALFORMED_LINES && dec.fatal.is_empty() {
+        dec.fatal = reason.clone()
+    }
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn parse_u32_strict(s: str) -> Option<u32> {
+    let .Some(v) = parse_u64_strict(s) else { return .None }
+    if v > 0xFFFF_FFFF { .None } else { .Some(v.to_u32()) }
+}
+
+priv fn parse_u16_strict(s: str) -> Option<u16> {
+    let .Some(v) = parse_u64_strict(s) else { return .None }
+    if v > 0xFFFF { .None } else { .Some(v.to_u16()) }
+}
+
+priv fn parse_u8_strict(s: str) -> Option<u8> {
+    let .Some(v) = parse_u64_strict(s) else { return .None }
+    if v > 0xFF { .None } else { .Some(v.to_u8()) }
+}
+
+/// Feeds one line (without trailing `\n` or `\r`). Returns true if the caller should flush `take_batch()`.
+pub fn StreamDecoder.feed_line(mut dec: StreamDecoder, line: str) -> bool {
+    if !dec.fatal.is_empty() || dec.saw_end { return false }
+    if line.is_empty() { return false }
+    dec.lines += 1
+    if dec.lines > MAX_STREAM_LINES {
+        dec.fatal = "Remote stream exceeded maximum line count."
+        return false
+    }
+    if line.len() > MAX_LINE_BYTES {
+        dec.fatal = "Remote stream contained an oversized line."
+        return false
+    }
+    if !dec.saw_header {
+        let parts = line.split("\t")
+        if parts.len() != 7 || parts[0] != STREAM_MAGIC {
+            dec.fatal = "Unexpected response from remote host (missing LEECH-STREAM 1 header)."
+            return false
+        }
+        let .Some(root) = decode_wire_str(parts[1], MAX_NAME_BYTES) else {
+            dec.fatal = "Malformed root path in remote stream header."
+            return false
+        }
+        let .Some(now) = parse_u32_strict(parts[2]) else { dec.fatal = "Malformed timestamp in remote header."; return false }
+        let .Some(total) = parse_u64_strict(parts[3]) else { dec.fatal = "Malformed volume size in remote header."; return false }
+        let .Some(free) = parse_u64_strict(parts[4]) else { dec.fatal = "Malformed free space in remote header."; return false }
+        if (parts[5] != "0" && parts[5] != "1") || (parts[6] != "0" && parts[6] != "1") {
+            dec.fatal = "Malformed flags in remote header."
+            return false
+        }
+        dec.header = StreamHeader { root, now, space: Space { total, free }, whole: parts[5] == "1", project_root: parts[6] == "1" }
+        dec.saw_header = true
+        return false
+    }
+    if line == "B" {
+        return !dec.batch.listed.is_empty()
+    }
+    let parts = line.split("\t")
+    if parts.is_empty() { return false }
+    match parts[0] {
+        "N" => {
+            if parts.len() != 7 { dec.record_malformed("Too many malformed node records in remote stream."); return false }
+            let .Some(remote_id) = parse_u32_strict(parts[1]) else { dec.record_malformed("Malformed node id."); return false }
+            let .Some(remote_parent) = parse_u32_strict(parts[2]) else { dec.record_malformed("Malformed parent id."); return false }
+            let .Some(flags) = parse_u64_strict(parts[3]) else { dec.record_malformed("Malformed node flags."); return false }
+            let .Some(bytes) = parse_u64_strict(parts[4]) else { dec.record_malformed("Malformed node size."); return false }
+            let .Some(newest) = parse_u32_strict(parts[5]) else { dec.record_malformed("Malformed node timestamp."); return false }
+            if remote_id == 0 || remote_id == remote_parent || parts[6].is_empty() {
+                dec.record_malformed("Invalid node parent/child relationship.")
+                return false
+            }
+            if dec.pending_parent is .Some(prev) && prev != remote_parent {
+                dec.drop_pending()
+                dec.record_malformed("Out-of-frame child record in remote stream.")
+            }
+            if dec.pending_parent.is_none() { dec.pending_parent = .Some(remote_parent) }
+            if dec.pending_kids.len() >= MAX_FOLDER_KIDS {
+                dec.fatal = "Remote folder exceeded maximum entry limit."
+                return false
+            }
+            let name_at = dec.pending_names.len()
+            if !decode_wire_escaped(parts[6], MAX_NAME_BYTES, mut dec.pending_names) {
+                dec.record_malformed("Malformed escaped filename in remote stream.")
+                return false
+            }
+            let name_len = dec.pending_names.len() - name_at
+            if name_len == 0 || name_len > 65_535 {
+                dec.record_malformed("Invalid filename length in remote stream.")
+                return false
+            }
+            if !dec.claimed_kids.insert(remote_id) {
+                dec.record_malformed("Duplicate child node id in remote stream.")
+                return false
+            }
+            dec.pending_kids.push(RawKid {
+                remote_id, name_at: name_at.to_u32(), name_len: name_len.to_u16()
+                dir: (flags & 1) != 0, bytes, newest
+            })
+            false
+        }
+        "L" => {
+            if parts.len() != 5 { dec.record_malformed("Too many malformed link records in remote stream."); return false }
+            if dec.links_seen >= MAX_STREAM_LINKS { dec.fatal = "Remote stream exceeded link limit."; return false }
+            let .Some(remote_parent) = parse_u32_strict(parts[1]) else { dec.record_malformed("Malformed link parent."); return false }
+            let .Some(shared) = parse_u64_strict(parts[2]) else { dec.record_malformed("Malformed link id."); return false }
+            let .Some(remote_target) = parse_u32_strict(parts[3]) else { dec.record_malformed("Malformed link target."); return false }
+            let .Some(bytes) = parse_u64_strict(parts[4]) else { dec.record_malformed("Malformed link size."); return false }
+            if dec.pending_parent is .Some(prev) && prev != remote_parent {
+                dec.drop_pending()
+                dec.record_malformed("Out-of-frame link record in remote stream.")
+            }
+            if dec.pending_parent.is_none() { dec.pending_parent = .Some(remote_parent) }
+            dec.links_seen += 1
+            dec.pending_links.push(RawLink { shared, remote_target, bytes })
+            false
+        }
+        "F" => {
+            if parts.len() != 8 { dec.record_malformed("Too many malformed folder records in remote stream."); return false }
+            let .Some(remote_id) = parse_u32_strict(parts[1]) else { dec.record_malformed("Malformed folder id."); return false }
+            let .Some(loose) = parse_u64_strict(parts[2]) else { dec.record_malformed("Malformed folder loose bytes."); return false }
+            let .Some(files) = parse_u32_strict(parts[3]) else { dec.record_malformed("Malformed folder file count."); return false }
+            let .Some(newest) = parse_u32_strict(parts[4]) else { dec.record_malformed("Malformed folder mtime."); return false }
+            let .Some(marks) = parse_u16_strict(parts[5]) else { dec.record_malformed("Malformed folder marks."); return false }
+            let .Some(flags) = parse_u64_strict(parts[6]) else { dec.record_malformed("Malformed folder flags."); return false }
+            let .Some(cleanup) = parse_u8_strict(parts[7]) else { dec.record_malformed("Malformed folder cleanup."); return false }
+            if cleanup > CLEANUP_NESTED { dec.record_malformed("Invalid folder cleanup class."); return false }
+            let (kids, links, names): (Vec<RawKid>, Vec<RawLink>, std.bytes.Bytes) = if dec.pending_parent == Option.Some(remote_id) {
+                (
+                    std.mem.replace(mut dec.pending_kids, []),
+                    std.mem.replace(mut dec.pending_links, []),
+                    std.mem.replace(mut dec.pending_names, std.bytes.Bytes.new())
+                )
+            } else {
+                if dec.pending_parent.is_some() { dec.drop_pending() }
+                ([], [], std.bytes.Bytes.new())
+            }
+            dec.pending_parent = .None
+            if !dec.seen_folders.insert(remote_id) {
+                dec.record_malformed("Duplicate folder record in remote stream.")
+                return false
+            }
+            let folder = RawFolder {
+                remote_id, loose, files, newest, marks
+                denied: (flags & 1) != 0, skipped: (flags & 2) != 0, cleanup
+                kids: move kids, links: move links, names: move names
+            }
+            if dec.id_map.lookup(remote_id) is .Some(local_id) {
+                dec.emit_folder(local_id, move folder)
+            } else {
+                if dec.deferred.len() >= MAX_STREAM_NODES || dec.deferred_kids + folder.kids.len() >= MAX_STREAM_NODES {
+                    dec.fatal = "Remote stream exceeded deferred folder limit."
+                    return false
+                }
+                dec.deferred_kids += folder.kids.len()
+                dec.deferred.insert(remote_id, move folder)
+            }
+            dec.batch.listed.len() >= BATCH_FLUSH_FOLDERS
+        }
+        "END" => {
+            if dec.pending_parent.is_some() { dec.drop_pending() }
+            if parts.len() != 6 { dec.record_malformed("Malformed END summary in remote stream."); return false }
+            let .Some(total_bytes) = parse_u64_strict(parts[1]) else { dec.record_malformed("Malformed END bytes."); return false }
+            let .Some(total_files) = parse_u64_strict(parts[2]) else { dec.record_malformed("Malformed END files."); return false }
+            let .Some(denied) = parse_u64_strict(parts[3]) else { dec.record_malformed("Malformed END denied."); return false }
+            let .Some(skipped) = parse_u64_strict(parts[4]) else { dec.record_malformed("Malformed END skipped."); return false }
+            dec.end_bytes = total_bytes
+            dec.end_files = total_files
+            dec.end_denied = denied
+            dec.end_skipped = skipped
+            if parts[5] != "-" && !parts[5].is_empty() {
+                if decode_wire_str(parts[5], MAX_NAME_BYTES) is .Some(w) { dec.end_warnings = move w }
+            }
+            dec.saw_end = true
+            !dec.batch.listed.is_empty()
+        }
+        _ => {
+            dec.record_malformed("Too many unknown records in remote stream.")
+            false
+        }
+    }
+}
+
+/// Takes any completed folders accumulated so far as a `Batch` ready for `Disk.merge`.
+pub fn StreamDecoder.take_batch(mut dec: StreamDecoder) -> Option<Batch> {
+    if dec.batch.listed.is_empty() { return .None }
+    let full = std.mem.replace(mut dec.batch, Batch.new())
+    .Some(move full)
+}
+
+pub fn StreamDecoder.summary_warning(dec: StreamDecoder) -> str {
+    let note = dec.end_warnings.clone()
+    if dec.malformed > 0 {
+        if !note.is_empty() { note.push("; ") }
+        note.push("skipped ${dec.malformed} malformed stream lines")
+    }
+    note
+}
+
+/// Events streamed incrementally from the background SSH worker thread to the GUI thread.
+pub enum RemoteEvent {
+    Header(StreamHeader),
+    Batch(Batch),
+    Done { warnings: str },
+    Failed(str),
+}
+
+/// Streaming SSH reader that shares the exact same cancellation and incremental merge model as `Scan`.
+pub struct RemoteScan {
+    priv events: std.sync.Channel<RemoteEvent>
+    priv stop: std.sync.Atomic<bool>
+}
+
+pub fn RemoteScan.new() -> RemoteScan {
+    RemoteScan {
+        events: std.sync.Channel.unbounded<RemoteEvent>()
+        stop: std.sync.Atomic.new(false)
+    }
+}
+
+pub fn RemoteScan.close(move r: RemoteScan) {
+    let RemoteScan { events, .. } = move r
+    (move events).release()
+}
+
+pub fn RemoteScan.cancel(r: RemoteScan) { r.stop.store(true, .Release) }
+
+/// Runs `ssh` directly, reads stdout incrementally, and streams parsed `Batch`es to `r.events`.
+pub fn RemoteScan.run(r: RemoteScan, target: RemoteTarget) needs { std.sys.Process } {
+    r.run_command(target, ssh_command(target))
+}
+
+pub fn RemoteScan.run_command(r: RemoteScan, target: RemoteTarget, cmd: std.sys.Command) needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = r.events.send(.Failed("Could not start ssh. Check that OpenSSH is installed and in PATH."))
+            r.events.close()
+            return
+        }
+    }
+    let dec = StreamDecoder.new()
+    let sent_header = false
+    let line_buf = std.bytes.Bytes.with_capacity(4096)
+    let chunk = std.bytes.Bytes.with_capacity(16_384)
+    let err_chunk = std.bytes.Bytes.with_capacity(1024)
+    let stderr_acc = std.bytes.Bytes.with_capacity(1024)
+    let aborted = false
+    let read_problem = ""
+    loop {
+        if r.stop.load(.Acquire) {
+            aborted = true
+            break
+        }
+        drain_stderr_nonblock(mut child, mut err_chunk, mut stderr_acc)
+        chunk.clear()
+        let got: std.Result<u64, str> = try { .Ok(child.read_stdout_within(mut chunk, 50_000_000)?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue()
+            std.sys.IoError { kind: .WouldBlock, .. } => continue()
+            std.sys.IoError { .. } => .Err("Lost connection while reading remote scan stream.")
+        }
+        let n = match got {
+            .Ok(v) => v
+            .Err(problem) => { read_problem = problem; break }
+        }
+        if n == 0 { break }
+        let raw = chunk.view_of()
+        let pos: u64 = 0
+        while pos < raw.len {
+            let nl = find_byte(raw, pos, '\n')
+            let end = nl ?? raw.len
+            let take = end - pos
+            if line_buf.len() + take > MAX_LINE_BYTES {
+                dec.fatal = "Remote stream contained an oversized line."
+                break
+            }
+            line_buf.push_bytes(raw[pos..end])
+            if nl is .Some(_) {
+                let len = line_buf.len()
+                if len > 0 && line_buf.byte(len - 1) == '\r' { len -= 1 }
+                let line = std.text.from_utf8_lossy(line_buf.view_range(0, len))
+                let flush = dec.feed_line(line)
+                line_buf.clear()
+                if !dec.fatal.is_empty() { break }
+                if dec.saw_header && !sent_header {
+                    sent_header = true
+                    let _ = r.events.send(.Header(dec.header.clone()))
+                }
+                if flush {
+                    if dec.take_batch() is .Some(b) { let _ = r.events.send(.Batch(move b)) }
+                }
+                pos = end + 1
+            } else {
+                pos = raw.len
+            }
+        }
+        if !dec.fatal.is_empty() || dec.saw_end { break }
+        continue()
+    }
+    if aborted || !dec.fatal.is_empty() {
+        child.abort()
+        if !aborted && !dec.fatal.is_empty() {
+            let _ = r.events.send(.Failed(dec.fatal.clone()))
+        }
+        r.events.close()
+        return
+    }
+    if !line_buf.is_empty() && !dec.saw_end {
+        let len = line_buf.len()
+        if len > 0 && line_buf.byte(len - 1) == '\r' { len -= 1 }
+        let line = std.text.from_utf8_lossy(line_buf.view_range(0, len))
+        let _ = dec.feed_line(line)
+        if dec.saw_header && !sent_header {
+            sent_header = true
+            let _ = r.events.send(.Header(dec.header.clone()))
+        }
+    }
+    if dec.take_batch() is .Some(b) { let _ = r.events.send(.Batch(move b)) }
+    let closed: std.Result<std.sys.Output, str> = try { .Ok(child.close()?) } catch { std.sys.IoError { .. } => .Err("SSH process did not exit cleanly.") }
+    match move closed {
+        .Err(problem) => {
+            if dec.saw_end { let _ = r.events.send(.Done { warnings: dec.summary_warning() }) }
+            else { let _ = r.events.send(.Failed(problem)) }
+        }
+        .Ok(out) => {
+            if !out.stderr.is_empty() && stderr_acc.len() < MAX_STDERR_BYTES {
+                let left = MAX_STDERR_BYTES - stderr_acc.len()
+                let raw_err: [u8] = out.stderr
+                let take = std.num.min(raw_err.len, left)
+                stderr_acc.push_bytes(raw_err[0..take])
+            }
+            let err_text = std.text.from_utf8_lossy(stderr_acc.view_of()).trim()
+            if dec.saw_end && out.status is .Code { code: 0 } {
+                let _ = r.events.send(.Done { warnings: dec.summary_warning() })
+            } else if dec.saw_end && dec.fatal.is_empty() {
+                let warn = dec.summary_warning()
+                if !err_text.is_empty() {
+                    if !warn.is_empty() { warn.push("; ") }
+                    warn.push(first_error_line(err_text))
+                }
+                let _ = r.events.send(.Done { warnings: warn })
+            } else {
+                let msg = format_ssh_failure(target, out.status, err_text, dec.saw_header, if !dec.fatal.is_empty() { dec.fatal } else { read_problem })
+                let _ = r.events.send(.Failed(move msg))
+            }
+        }
+    }
+    r.events.close()
+}
+
+priv fn drain_stderr_nonblock(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, mut acc: std.bytes.Bytes) {
+    chunk.clear()
+    let got = try { child.read_stderr_within(mut chunk, 0)? } catch { std.sys.IoError { .. } => 0 }
+    if got > 0 && acc.len() < MAX_STDERR_BYTES {
+        let take = std.num.min(chunk.len(), MAX_STDERR_BYTES - acc.len())
+        acc.push_bytes(chunk.view_range(0, take))
+    }
+}
+
+priv fn find_byte(raw: [u8], from: u64, needle: u8) -> Option<u64> {
+    for i in from..raw.len { if raw[i] == needle { return .Some(i) } }
+    .None
+}
+
+priv fn first_error_line(text: str) -> str {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    ""
+}
+
+pub fn format_ssh_failure(target: RemoteTarget, status: std.sys.Exit, stderr: str, saw_header: bool, detail: str) -> str {
+    let bin = if target.bin.is_empty() { "leech" } else { target.bin }
+    let lower = std.text.lower(stderr)
+    if status is .Code { code: 127 } || lower.contains("command not found") || lower.contains(": not found") {
+        return "Remote host ${target.host_label()} does not have '$bin' installed. Install leech on the remote host or set a remote binary path."
+    }
+    let first = first_error_line(stderr)
+    if !first.is_empty() { return "SSH (${target.host_label()}): $first" }
+    if !detail.is_empty() { return detail.clone() }
+    if !saw_header { return "SSH scan on ${target.host_label()} failed before streaming started." }
+    "Remote scan on ${target.host_label()} ended unexpectedly before completion."
+}
+
+/// Drains arrived remote events into `app` for up to `budget_ns`. Returns false once the remote
+/// stream is finished or failed.
+pub fn RemoteScan.merge_into(r: RemoteScan, mut app: App, budget_ns: u64) -> bool {
+    let start = std.perf.now_ns()
+    loop {
+        let got = r.events.try_recv()
+        if got is .Ok(ev) {
+            match move ev {
+                .Header(hdr) => {
+                    app.disk = Disk.new(hdr.root, hdr.now)
+                    app.disk.nodes[0].role = if hdr.project_root { PROJECT } else { SYSTEM }
+                    app.space = hdr.space
+                    app.whole = hdr.whole
+                }
+                .Batch(batch) => app.disk.merge(move batch)
+                .Done { warnings } => {
+                    if !warnings.is_empty() { app.note = move warnings }
+                    return false
+                }
+                .Failed(problem) => {
+                    app.reading = false
+                    app.busy = false
+                    app.stale = 0.0
+                    app.nav_note = move problem
+                    app.disk.finish()
+                    app.collect_results()
+                    app.lay_out(true)
+                    return false
+                }
+            }
+        } else {
+            return !(r.events.is_closed() && r.events.len() == 0)
+        }
+        if std.perf.now_ns() - start > budget_ns { return true }
+        continue()
+    }
+}

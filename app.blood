@@ -21,7 +21,8 @@ pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, prob
     ToggleFolder(u32), ClearBulk, ReviewBulk, MoveBulk, FileLocation, ReviewList, ThreeD(bool), Replay, Pause, Detail, Large, Trace(u32), Release { x: f32, y: f32 },
     Trees(bool), CheckTree(bool), Search(str), Size(u64), StirCategory { kind: Kind, x: f32 }, Category(Kind), ResetFilters, Layout(bool), Sort, Page(bool), Locate,
     Hover { x: f32, y: f32 }, Leave, Press { x: f32, y: f32 }, Go(u32), Up, Age(u64), Pick(u32), Drain, Reveal, OpenFolder, CopyPath, Rescan,
-    Browse, Home, Volumes, MountAt(u64), DismissNavigation, ShowNix, RefreshNix, CloseNix, Scenario(ScenarioAction) }
+    Browse, Home, Volumes, MountAt(u64), DismissNavigation, ShowNix, RefreshNix, CloseNix, Scenario(ScenarioAction),
+    OpenRemote, CloseRemote, RemoteInput(str), RemoteBinInput(str), ConnectRemote, DisconnectRemote }
 
 /// The size of the whole volume and what is free on it, in bytes. Zero when unknown.
 @derive(Copy) pub struct Space { total: u64 = 0, free: u64 = 0 }
@@ -38,6 +39,14 @@ pub struct App {
     place: str
     whole: bool = false
     home: str = ""
+    local_root: str = ""
+    /// Non-empty when viewing a remote SSH scan. Disables all local destructive/filesystem actions.
+    remote_target: str = ""
+    remote_spec: Option<RemoteTarget> = .None
+    remote_open: bool = false
+    remote_input: str = ""
+    remote_bin_input: str = ""
+    remote_error: str = ""
     navigating: bool = false
     volumes: Option<Vec<Mount>> = .None
     nav_note: str = ""
@@ -91,6 +100,16 @@ pub struct App {
     time: f32 = 0.0
     copy_path: Option<str> = .None
     jobs: Vec<Job> = []
+}
+
+pub fn App.is_remote(a: App) -> bool { !a.remote_target.is_empty() }
+
+pub fn App.remote_host_label(a: App) -> str {
+    if a.remote_spec is .Some(t) { t.host_label() } else { a.remote_target.clone() }
+}
+
+pub fn App.remote_badge(a: App) -> str {
+    if a.remote_spec is .Some(t) { t.badge() } else { "Remote: ${a.remote_target}" }
 }
 
 pub fn App.map_size(a: App) -> (f32, f32) {
@@ -186,6 +205,11 @@ pub fn App.take(mut a: App, move done: Done) {
                 .Cancelled => {}
                 .Unavailable(problem) => a.nav_note = move problem
                 .Ready { path, space, whole, now } => {
+                    a.remote_target = ""
+                    a.remote_spec = .None
+                    a.remote_open = false
+                    a.remote_error = ""
+                    a.local_root = path.clone()
                     a.place = short_place(path, a.home)
                     a.space = space
                     a.whole = whole
@@ -306,6 +330,17 @@ fn App.filter_changed(mut a: App) {
 
 pub fn App.act(mut a: App, msg: Msg) {
     if a.bulk.pending > 0 { return }
+    if a.remote_open {
+        match msg {
+            .CloseRemote | .Up => { a.remote_open = false; a.remote_error = "" }
+            .RemoteInput(text) => { a.remote_input = text.clone(); a.remote_error = "" }
+            .RemoteBinInput(text) => { a.remote_bin_input = text.clone(); a.remote_error = "" }
+            .ConnectRemote => a.connect_remote()
+            .DisconnectRemote => a.disconnect_remote()
+            _ => {}
+        }
+        return
+    }
     if a.nix_open {
         match msg {
             .CloseNix | .Up => { a.nix_open = false; a.scenario = Scenario {} }
@@ -317,6 +352,20 @@ pub fn App.act(mut a: App, msg: Msg) {
         return
     }
     match msg {
+        .OpenRemote => {
+            if std.os.target_os() == 2 || a.navigating || (a.busy && !a.reading) { return }
+            a.armed = false
+            a.bulk.review = false
+            a.volumes = .None
+            a.remote_error = ""
+            if a.remote_input.is_empty() && a.remote_spec is .Some(t) {
+                a.remote_input = t.display()
+                a.remote_bin_input = if t.bin == "leech" { "" } else { t.bin.clone() }
+            }
+            a.remote_open = true
+            return
+        }
+        .DisconnectRemote => { a.disconnect_remote(); return }
         .ShowNix => {
             if !std.os.linux() || a.navigating || (a.busy && !a.reading) { return }
             a.armed = false
@@ -345,7 +394,7 @@ pub fn App.act(mut a: App, msg: Msg) {
     match msg {
         .ToggleFolder(node) => a.toggle_folder(node)
         .ClearBulk => { a.bulk = Bulk {} }
-        .ReviewBulk => { if !a.bulk.nodes.is_empty() { a.bulk.review = true } }
+        .ReviewBulk => { if !a.is_remote() && !a.bulk.nodes.is_empty() { a.bulk.review = true } }
         .MoveBulk => a.move_folders()
         .FileLocation => { if a.flow.pinned != NONE { a.picked = .Some(a.flow.pinned); a.armed = false; a.note = "" } }
         .ReviewList => { a.review = !a.review }
@@ -399,6 +448,7 @@ pub fn App.act(mut a: App, msg: Msg) {
             a.filter_changed()
         }
         .CheckTree(online) => {
+            if a.is_remote() { return }
             let .Some(it) = a.item() else { return }
             if it.kind != .Tree || a.busy || a.reading { return }
             a.checking = .Some(it.node)
@@ -520,8 +570,9 @@ pub fn App.act(mut a: App, msg: Msg) {
         }
         .Locate => { if a.picked is .Some(node) { a.go(a.disk.parent(node)) } }
         .Drain => {
+            if a.is_remote() { return }
             let .Some(it) = a.item() else { return }
-            if a.busy || a.reading || !a.disk.can_trash(it.node) { return }
+            if a.busy || a.reading || !a.can_trash(it.node) { return }
             if !a.armed { a.armed = true; return }
             a.armed = false
             a.busy = true
@@ -529,30 +580,32 @@ pub fn App.act(mut a: App, msg: Msg) {
         }
         .OpenFolder | .CopyPath => {
             if std.os.target_os() != 1 { return }
+            if msg is .OpenFolder && a.is_remote() { return }
             let node = a.picked ?? a.focus
             a.armed = false
-            let path = if a.whole && node == 0 { "/" } else { a.disk.path(node) }
+            let path = if a.whole && node == 0 && !a.is_remote() { "/" } else { a.disk.path(node) }
             if msg is .CopyPath { a.copy_path = .Some(move path) }
             else if a.disk.is_dir(node) { a.jobs.push(.OpenFolder { path: move path }) }
         }
         .Reveal => {
+            if a.is_remote() { return }
             let .Some(node) = a.picked else { return }
             a.armed = false
             a.jobs.push(.Reveal { path: a.disk.path(node) })
         }
         .Rescan => { if !a.busy { a.start_scan(a.disk.root.clone(), a.disk.now) } }
-        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation | .ShowNix | .RefreshNix | .CloseNix | .Scenario(_) => {}
+        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation | .ShowNix | .RefreshNix | .CloseNix | .Scenario(_) | .OpenRemote | .CloseRemote | .RemoteInput(_) | .RemoteBinInput(_) | .ConnectRemote | .DisconnectRemote => {}
     }
 }
 
 fn App.navigate(mut a: App, msg: Msg) {
-    if !std.os.linux() { return }
     if msg is .DismissNavigation { a.nav_note = ""; return }
+    if !std.os.linux() { return }
     if msg is .Volumes && a.volumes.is_some() { a.volumes = .None; return }
     if a.navigating || (a.busy && !a.reading) { return }
     match msg {
         .Browse => {
-            let path = a.disk.path(a.focus)
+            let path = if a.is_remote() { if !a.local_root.is_empty() { a.local_root.clone() } else if !a.home.is_empty() { a.home.clone() } else { "/" } } else { a.disk.path(a.focus) }
             a.jobs.push(.Browse { path: if path.contains("�") { a.disk.root.clone() } else { move path } })
         }
         .Home => {
@@ -598,6 +651,48 @@ fn App.start_scan(mut a: App, root: str, now: u32) {
     a.cells.clear()
     a.past.clear()
     a.jobs.push(.Scan)
+}
+
+fn App.connect_remote(mut a: App) {
+    match parse_remote_spec_with_bin(a.remote_input.trim(), a.remote_bin_input) {
+        .Err(problem) => { a.remote_error = move problem }
+        .Ok(target) => {
+            if !a.is_remote() && a.local_root.is_empty() { a.local_root = a.disk.root.clone() }
+            let label = target.display()
+            let path = target.path.clone()
+            a.remote_open = false
+            a.remote_error = ""
+            a.remote_target = label.clone()
+            a.remote_spec = .Some(move target)
+            a.place = move label
+            a.whole = false
+            a.space = Space {}
+            a.bulk = Bulk {}
+            a.review = false
+            a.shown = 0.0
+            a.drained = 0
+            a.start_scan(path, a.disk.now)
+        }
+    }
+}
+
+fn App.disconnect_remote(mut a: App) {
+    if !a.is_remote() { return }
+    a.remote_open = false
+    a.remote_error = ""
+    a.remote_target = ""
+    a.remote_spec = .None
+    let back = if !a.local_root.is_empty() { a.local_root.clone() }
+        else if !a.home.is_empty() { a.home.clone() }
+        else { "/" }
+    a.place = short_place(back, a.home)
+    a.whole = back == "/"
+    a.space = Space {}
+    a.bulk = Bulk {}
+    a.review = false
+    a.shown = 0.0
+    a.drained = 0
+    a.start_scan(real_root(back), a.disk.now)
 }
 
 /// Use the same denominator for all rows, even during a partial scan.
