@@ -58,6 +58,8 @@ nix run . -- "$HOME" --time
 
 Leech starts in your home directory. If it is unavailable, Leech starts at the filesystem root. An explicit path takes priority.
 
+To add Leech to your application menu, run `nix profile install .` from this checkout. Desktops that register folder handlers from your profile can also offer Leech in a folder's **Open With** menu. To scan a folder directly from the command line, run `nix run . -- /path/to/folder`.
+
 Use **Folder…** (`Ctrl+O`) to choose a directory, **Home** to return to your home directory, or **Volumes** to scan a different mount. The picker uses Zenity. **Reveal** asks the desktop file manager to select the item and falls back to opening its parent.
 
 The flake supplies Blood 0.0.23, Clang, wgpu-native and the desktop tools. The graphical view needs a Vulkan driver and a Wayland or X11 session. On x86-64 the Blood compiler requires x86-64-v3. Tested on x86-64 NixOS with Wayland.

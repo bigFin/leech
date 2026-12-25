@@ -10,6 +10,8 @@ on:
       - '**.patch'
       - '**.c'
       - '**.wgsl'
+      - packaging/leech.desktop
+      - packaging/Leech.svg
       - tools/linux-smoke.py
       - .github/workflows/linux.yml
   push:
@@ -27,7 +29,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - name: Build the Linux package and run Blood tests
+      - name: Build the Linux package, run Blood tests and validate the desktop entry
         run: nix build --no-write-lock-file -L
       - name: Scan a fixture and render with software Vulkan
         run: |

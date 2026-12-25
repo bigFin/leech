@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Leech
+GenericName=Disk Usage Explorer
+Comment=Explore disk usage and find space to reclaim
+Exec=leech %f
+Icon=leech
+Terminal=false
+Categories=System;Filesystem;
+MimeType=inode/directory;
+Keywords=disk;storage;space;cleanup;bloat;usage;

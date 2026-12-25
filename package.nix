@@ -91,6 +91,10 @@ pkgs.llvmPackages.stdenv.mkDerivation {
     install -Dm755 leech $out/bin/leech
     install -Dm644 ${./LICENSE} $out/share/licenses/leech/LICENSE
     install -Dm644 ${./tools/blood-ui.LICENSE} $out/share/licenses/leech/Blood-UI.LICENSE
+    install -Dm644 ${./packaging/Leech.svg} "$out/share/icons/hicolor/scalable/apps/leech.svg"
+    install -Dm644 ${./packaging/leech.desktop} "$out/share/applications/leech.desktop"
+    substituteInPlace "$out/share/applications/leech.desktop" \
+      --replace-fail 'Exec=leech %f' "Exec=$out/bin/leech %f"
     wrapProgram $out/bin/leech --prefix PATH : ${
       lib.makeBinPath [
         pkgs.git
@@ -99,6 +103,14 @@ pkgs.llvmPackages.stdenv.mkDerivation {
         pkgs.zenity
       ]
     }
+  '';
+  doInstallCheck = true;
+  nativeInstallCheckInputs = [ pkgs.desktop-file-utils ];
+  installCheckPhase = ''
+    runHook preInstallCheck
+    desktop-file-validate "$out/share/applications/leech.desktop"
+    test -s "$out/share/icons/hicolor/scalable/apps/leech.svg"
+    runHook postInstallCheck
   '';
   meta.mainProgram = "leech";
 }
