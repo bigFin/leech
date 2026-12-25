@@ -6,22 +6,64 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let win = std.os.target_os() == 2
         let home = if win { std.text.replace(std.sys.Env.var("USERPROFILE") ?? "C:/", "\\", "/") } else { std.sys.Env.var("HOME") ?? (if std.os.linux() { "" } else { "/" }) }
-        let root = if args.is_empty() { if win { home.clone() } else { "/" } } else { args[0].clone() }
-        if win {
-            let cwd = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => home.clone() }
-            root = windows_root(root, cwd)
-            let wide = win_wide(root)
-            let attrs = Folder.attributes(wide.view_of())
-            if !win_skip(attrs) && (attrs & 16) == 0 {
-                std.sys.Stdio.eprintln("leech: $root is not a folder"); return 1
+        if !args.is_empty() && args[0] == "--stream-scan" {
+            if args.len() != 2 { std.sys.Stdio.eprintln("usage: leech --stream-scan <path>"); return 2 }
+            let root = resolve_local_root(args[1].clone(), home)
+            if root.is_empty() { return 1 }
+            let whole = root == "/" || win && root.len() == 3 && root.ends_with(":/")
+            let project = if win { windows_project_root(root) } else { !root.contains("/.") && !root.contains("/Library") }
+            let space = space_of(root)
+            return run_stream_scan(StreamHeader { root, now: seconds_now(), space, whole, project_root: project })
+        }
+        let remote_spec: Option<RemoteTarget> = .None
+        if !args.is_empty() && (args[0] == "--ssh" || args[0].starts_with("ssh://")) {
+            let (raw_spec, start_extra) = if args[0] == "--ssh" {
+                if args.len() < 2 { std.sys.Stdio.eprintln("usage: leech --ssh [user@]host:/path [--remote-bin <path>]"); return 2 }
+                (args[1].clone(), 2u64)
+            } else {
+                (args[0].clone(), 1u64)
             }
-        } else if !root.starts_with("/") { root = std.path.normalize(std.path.join(std.sys.Env.var("PWD") ?? "/", root)) }
-        if !(std.sys.Fs.exists(root) ?? false) { std.sys.Stdio.eprintln("leech: $root does not exist"); return 1 }
+            let remote_bin = ""
+            let i = start_extra
+            while i < args.len() {
+                if args[i] == "--remote-bin" {
+                    if i + 1 >= args.len() { std.sys.Stdio.eprintln("leech: --remote-bin requires a path"); return 2 }
+                    remote_bin = args[i + 1].clone()
+                    i += 2
+                } else if args[i].starts_with("--remote-bin=") {
+                    remote_bin = args[i][13..args[i].len()].clone()
+                    i += 1
+                } else {
+                    std.sys.Stdio.eprintln("leech: unexpected argument '${args[i]}'"); return 2
+                }
+            }
+            match parse_remote_spec_with_bin(raw_spec, remote_bin) {
+                .Ok(target) => remote_spec = .Some(move target)
+                .Err(problem) => { std.sys.Stdio.eprintln("leech: $problem"); return 1 }
+            }
+        }
         let now_u64 = seconds_now_u64()
         let now = std.num.min(now_u64, 0xFFFF_FFFF).to_u32()
-        let app = App { place: short_place(root, home), home: home.clone(), whole: root == "/" || win && root.len() == 3 && root.ends_with(":/"), nix_available: nix_available(), disk: Disk.new(real_root(root), now), now: now_u64, space: space_of(root) }
-        if args.len() > 1 && args[1] == "--render" { return leech.shots.run(move app, args.view_of()[2..args.len()]) }
-        if args.len() > 1 && args[1] == "--time" { return time_scan(app.disk.root, now) }
+        let app = if remote_spec is .Some(target) {
+            let fallback = if !home.is_empty() { home.clone() } else if win { "C:/" } else { "/" }
+            App {
+                place: target.display(), home: home.clone(), local_root: fallback, whole: false
+                nix_available: nix_available(), disk: Disk.new(target.path, now), now: now_u64, space: Space {}
+                remote_target: target.display(), remote_spec: .Some(move target)
+            }
+        } else {
+            let raw_root = if args.is_empty() { if win { home.clone() } else { "/" } } else { args[0].clone() }
+            let root = resolve_local_root(raw_root, home)
+            if root.is_empty() { return 1 }
+            let local_app = App {
+                place: short_place(root, home), home: home.clone(), local_root: root.clone()
+                whole: root == "/" || win && root.len() == 3 && root.ends_with(":/")
+                nix_available: nix_available(), disk: Disk.new(real_root(root), now), now: now_u64, space: space_of(root)
+            }
+            if args.len() > 1 && args[1] == "--render" { return leech.shots.run(move local_app, args.view_of()[2..args.len()]) }
+            if args.len() > 1 && args[1] == "--time" { return time_scan(local_app.disk.root, now) }
+            move local_app
+        }
         let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
         defer (move jobs).release()
         let results: std.sync.Channel<Done> = std.sync.Channel.unbounded()
@@ -37,6 +79,23 @@ pub fn main() -> u8 {
         }
         code
     }
+}
+
+priv fn resolve_local_root(raw: str, home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, Folder } {
+    let root = raw.clone()
+    if std.os.target_os() == 2 {
+        let cwd = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => home.clone() }
+        root = windows_root(root, cwd)
+        let wide = win_wide(root)
+        let attrs = Folder.attributes(wide.view_of())
+        if !win_skip(attrs) && (attrs & 16) == 0 {
+            std.sys.Stdio.eprintln("leech: $root is not a folder"); return ""
+        }
+    } else if !root.starts_with("/") {
+        root = std.path.normalize(std.path.join(std.sys.Env.var("PWD") ?? "/", root))
+    }
+    if !(std.sys.Fs.exists(root) ?? false) { std.sys.Stdio.eprintln("leech: $root does not exist"); return "" }
+    root
 }
 
 /// Unix seconds, to compare with the times of files.
@@ -192,7 +251,7 @@ fn time_scan(root: str, now: u32) -> u8 needs { std.sys.Env, std.tasks.Tasks, st
 }
 
 /// Shows the window and keeps reading the disk until the user closes it.
-fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, Skin, std.tasks.Tasks, std.os.Libc, Folder } {
+fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost, Skin, Volume, std.tasks.Tasks, std.os.Libc, Folder } {
     let (w, h) = (1440.0f32, 900.0f32)
     let sh = ui.Window.open(w, h, "Leech", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 900.0, min_h_pt: 640.0 })
     if !sh.is_open() { return 2 }
@@ -209,25 +268,37 @@ fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<
 }
 
 /// One scan and the time until the next one. True when the user asks for another.
-fn session(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, std.tasks.Tasks, std.os.Libc, Folder } {
+fn session(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost, Volume, std.tasks.Tasks, std.os.Libc, Folder } {
     app.now = seconds_now_u64()
     app.disk.now = std.num.min(app.now, 0xFFFF_FFFF).to_u32()
+    let again = false
+    app.jobs = []
+    if app.remote_spec.clone() is .Some(target) {
+        let remote = RemoteScan.new()
+        defer (move remote).close()
+        scope {
+            let reader = fork { remote.run(target) }
+            again = turn(mut app, mut sh, mut scene, jobs, results) { mut a, budget => remote.merge_into(mut a, budget) }
+            remote.cancel()
+            reader.join_ok()
+        }
+        return again
+    }
     let scan = Scan.new()
     scan.linux_environment()
     defer (move scan).close()
     let root = app.disk.root.clone()
-    let again = false
-    app.jobs = []
+    if app.space.total == 0 { app.space = space_of(root) }
     scope {
         let reader = fork { scan.run(root) }
-        again = turn(mut app, mut sh, mut scene, scan, jobs, results)
+        again = turn(mut app, mut sh, mut scene, jobs, results) { mut a, budget => scan.merge_into(mut a.disk, budget) }
         scan.cancel()
         reader.join_ok()
     }
     again
 }
 
-fn turn(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, scan: Scan, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+fn turn(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>, merge: (mut App, u64) -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let started = std.perf.now_ns()
     let last = started
@@ -238,7 +309,7 @@ fn turn(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, scan: Scan, j
         let open = sh.poll_inputs_with(if moving { 1 } else { 60 }, mut into, mut scene, mut app, ui.OutlineText {}, draw) { mut a, move msg, move cmds => a.act(msg); move cmds }
         if !open { return false }
         if std.mem.replace(mut app.copy_path, .None) is .Some(path) {
-            let _ = sh.clipboard_write(usual_path(path))
+            let _ = sh.clipboard_write(if app.is_remote() { path } else { usual_path(path) })
         }
         while results.try_recv() is .Ok(done) { app.take(move done); scene.invalidate() }
         let again = false
@@ -246,7 +317,8 @@ fn turn(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, scan: Scan, j
         if again { return true }
         // Merges for at most a third of a frame, so the map stays smooth while the disk pours in.
         if app.reading {
-            app.grew(scan.merge_into(mut app.disk, 5_000_000))
+            let still = merge(mut app, 5_000_000)
+            if app.reading { app.grew(still) }
             app.took = ((std.perf.now_ns() - started).to_f64() / 1.0e9).to_f32()
         }
         let size = scene.vp()
