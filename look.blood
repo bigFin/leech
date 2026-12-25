@@ -66,20 +66,28 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
         v.col("left", ui.Box { w: .Fixed(mw + PAD), h: .Fill, pad: ui.Insets { left: PAD } }) { mut v =>
             crumbs(a, mut v, mw)
             if a.scenario.overlay_active { overlay_banner(a, mut v, mw) }
-            v.stack("map", ui.Box { w: .Fixed(mw), h: .Fixed(mh), style: v.style(ui.Style { clip_children: true }) }) { mut v => map(a, mut v, mw, mh) }
-            v.on_input() { move e =>
-                match e.kind {
-                    .Move => .Send(.Hover { x: e.x, y: e.y })
-                    .Up { button: .Left } => .Send(.Release { x: e.x, y: e.y })
-                    .Cancel => .Send(.Leave)
-                    .Leave => .Send(.Leave)
-                    .Down { button: .Left, .. } => .Send(.Press { x: e.x, y: e.y })
-                    _ => .Pass
+            if a.compare.open {
+                if a.compare.draft is .Some(plan) {
+                    transfer_sheet(a, plan, mut v, mw, mh)
+                } else {
+                    compare_workspace(a, mut v, mw, mh)
+                }
+            } else {
+                v.stack("map", ui.Box { w: .Fixed(mw), h: .Fixed(mh), style: v.style(ui.Style { clip_children: true }) }) { mut v => map(a, mut v, mw, mh) }
+                v.on_input() { move e =>
+                    match e.kind {
+                        .Move => .Send(.Hover { x: e.x, y: e.y })
+                        .Up { button: .Left } => .Send(.Release { x: e.x, y: e.y })
+                        .Cancel => .Send(.Leave)
+                        .Leave => .Send(.Leave)
+                        .Down { button: .Left, .. } => .Send(.Press { x: e.x, y: e.y })
+                        _ => .Pass
+                    }
                 }
             }
             foot(a, mut v, mw)
         }
-        panel(a, mut v)
+        if a.compare.open { compare_panel(a, mut v) } else { panel(a, mut v) }
     }
 }
 
@@ -124,8 +132,8 @@ priv fn crumbs(a: App, mut v: ui.View<Msg>, w: f32) {
         }
         if !a.busy && !a.navigating { v.button_box("scan", "Rescan", .Fixed(72.0), .Fixed(26.0), control(mut v, false), .Rescan) }
     }
-    let wide_recent = w >= 780.0
-    v.row("tools", ui.Box { w: .Fixed(w), h: .Fixed(48.0), align: .Center, gap: if wide_recent { 8.0 } else { 6.0 }, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+    let wide_recent = w >= 920.0
+    v.row("tools", ui.Box { w: .Fixed(w), h: .Fixed(48.0), align: .Center, gap: if wide_recent { 8.0 } else { 4.0 }, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
         if a.nav_note != "" {
             let size = 13.0f32
             let note = fit(mut v, a.nav_note, w - 84.0, ui.Font.sized(size, ui.FACE_MEDIUM), .Middle)
@@ -133,9 +141,27 @@ priv fn crumbs(a: App, mut v: ui.View<Msg>, w: f32) {
             v.button_box("dismiss_nav", "Dismiss", .Fixed(64.0), .Fixed(26.0), control(mut v, false), .DismissNavigation)
             return
         }
+        if a.compare.open {
+            v.button_box("shared_scale", "Shared scale", .Fixed(98.0), .Fixed(30.0), control(mut v, a.compare.shared_scale), .Compare(.SharedScale))
+            if a.compare.right.loaded() && !a.reading && !a.compare.right.reading && !a.navigating && !a.compare.right.navigating && !a.compare.transfer_active() {
+                v.button_box("swap_panes", "⇄ Swap", .Fixed(70.0), .Fixed(30.0), control(mut v, false), .Compare(.Swap))
+            }
+            if !a.compare.transfer_active() {
+                v.button_box("close_split", "Close split", .Fixed(82.0), .Fixed(30.0), control(mut v, false), .Compare(.Close))
+            }
+            if std.os.linux() && a.nix_available && w >= 660.0 { v.button_box("nix", "Nix store", .Fixed(82.0), .Fixed(30.0), control(mut v, false), .ShowNix) }
+            if !a.reading { recent_strip(a, mut v, w >= 990.0) }
+            v.space()
+            for mode in [false, true] {
+                let name = if mode { "Matches" } else { "All" }
+                v.button_box(name, name, .Fixed(if mode { 66.0 } else { 38.0 }), .Fixed(26.0), control(mut v, a.matches_only == mode), .Layout(mode))
+            }
+            return
+        }
         if a.reading {
-            if std.os.linux() && a.nix_available { v.button_box("nix", "Nix store", .Fixed(82.0), .Fixed(30.0), control(mut v, false), .ShowNix) }
+            if !a.is_remote() && std.os.linux() && a.nix_available { v.button_box("nix", "Nix store", .Fixed(82.0), .Fixed(30.0), control(mut v, false), .ShowNix) }
             if std.os.target_os() != 2 { v.button_box("remote", "Remote…", .Fixed(74.0), .Fixed(30.0), control(mut v, a.is_remote()), .OpenRemote) }
+            if std.os.linux() && !a.is_remote() { v.button_box("split", "Split", .Fixed(48.0), .Fixed(30.0), control(mut v, false), .Compare(.Toggle)) }
             let status = if a.is_remote() { "Streaming from ${a.remote_host_label()}…    ${fixed(a.took.to_f64(), 1)} s" } else { "Scanning folders…    ${fixed(a.took.to_f64(), 1)} s" }
             v.text("progress", status, font(mut v, 13.0, ui.FACE_MEDIUM, 0.68))
             if a.is_remote() {
@@ -149,29 +175,31 @@ priv fn crumbs(a: App, mut v: ui.View<Msg>, w: f32) {
             bg: .Some(ink(SOLID, 1.0)), border_w: 1.0, border: .Some(ink(if a.filters.query == "" { 0x392c2e } else { 0x98515a }, 1.0))
             radius: 8.0, pad: ui.Insets.xy(11.0, 6.0), caret_ink: .Some(ink(0xff988a, 1.0))
         })
-        let show_nix = std.os.linux() && a.nix_available
+        let show_nix = !a.is_remote() && std.os.linux() && a.nix_available
         let show_remote = std.os.target_os() != 2
+        let show_split = std.os.linux() && !a.is_remote()
         let reset_on = a.filters.active() || a.matches_only || a.recent_active()
         let search_w: f32 = if wide_recent {
-            let reserve: f32 = 160.0 + 68.0 + 190.0 + (if show_nix { 90.0 } else { 0.0 }) + (if show_remote { 84.0 } else { 0.0 }) + (if reset_on { 62.0 } else { 0.0 }) + (if a.recent_active() { 208.0 } else { 0.0 }) + 48.0
+            let reserve: f32 = 160.0 + 68.0 + 190.0 + (if show_nix { 90.0 } else { 0.0 }) + (if show_remote { 84.0 } else { 0.0 }) + (if show_split { 58.0 } else { 0.0 }) + (if reset_on { 62.0 } else { 0.0 }) + (if a.recent_active() { 208.0 } else { 0.0 }) + 48.0
             std.num.clamp(w - reserve, 110.0, 320.0)
         } else {
-            let reserve: f32 = (if show_nix { 82.0 } else { 0.0 }) + (if show_remote { 78.0 } else { 0.0 }) + (if a.recent_active() { 150.0 } else { 190.0 }) + 114.0 + (if reset_on { 56.0 } else { 0.0 }) + (if a.recent_active() { 48.0 } else { 0.0 }) + 32.0
-            std.num.clamp(w - reserve, 96.0, 240.0)
+            let reserve: f32 = (if show_nix { 40.0 } else { 0.0 }) + (if show_remote { 38.0 } else { 0.0 }) + (if show_split { 44.0 } else { 0.0 }) + 106.0 + 104.0 + (if reset_on { 48.0 } else { 0.0 }) + (if a.recent_active() { 44.0 } else { 0.0 }) + 36.0
+            std.num.clamp(w - reserve, 84.0, 240.0)
         }
         v.field("query", if a.filters.trees { "Search worktree paths" } else if w < 600.0 { "Search paths or types" } else { "Search cleanup paths or categories" }, a.filters.query, ui.FieldSpec { w: .Fixed(search_w), h: .Fixed(32.0), style: search }) { move text => .Search(move text) }
         if reset_on {
             v.button_box("reset", "Reset", .Fixed(if wide_recent { 54.0 } else { 48.0 }), .Fixed(30.0), control(mut v, false), .ResetFilters)
         }
         recent_strip(a, mut v, wide_recent)
-        if show_nix { v.button_box("nix", if wide_recent { "Nix store" } else { "Nix" }, .Fixed(if wide_recent { 80.0 } else { 44.0 }), .Fixed(30.0), control(mut v, a.scenario.overlay_active), .ShowNix) }
-        if show_remote { v.button_box("remote", if wide_recent { "Remote…" } else { "SSH" }, .Fixed(if wide_recent { 74.0 } else { 46.0 }), .Fixed(30.0), control(mut v, a.is_remote()), .OpenRemote) }
+        if show_nix { v.button_box("nix", if wide_recent { "Nix store" } else { "Nix" }, .Fixed(if wide_recent { 80.0 } else { 40.0 }), .Fixed(30.0), control(mut v, a.scenario.overlay_active), .ShowNix) }
+        if show_remote { v.button_box("remote", if wide_recent { "Remote…" } else { "SSH" }, .Fixed(if wide_recent { 74.0 } else { 38.0 }), .Fixed(30.0), control(mut v, a.is_remote()), .OpenRemote) }
+        if show_split { v.button_box("split", "Split", .Fixed(if wide_recent { 50.0 } else { 44.0 }), .Fixed(30.0), control(mut v, false), .Compare(.Toggle)) }
         v.space()
-        let compact_layout = !wide_recent && a.recent_active()
-        v.row("layout", ui.Box { w: .Fixed(if compact_layout { 142.0 } else { 190.0 }), style: v.style(ui.Style { bg: .Some(ink(SOLID, 1.0)), radius: 8.0, pad: ui.Insets.all(3.0) }) }) { mut v =>
+        let compact_layout = !wide_recent
+        v.row("layout", ui.Box { w: .Fixed(if compact_layout { 106.0 } else { 190.0 }), style: v.style(ui.Style { bg: .Some(ink(SOLID, 1.0)), radius: 8.0, pad: ui.Insets.all(3.0) }) }) { mut v =>
             for mode in [false, true] {
                 let name = if compact_layout { if mode { "Matches" } else { "All" } } else if mode { "Matches only" } else { "All files" }
-                let bw: f32 = if compact_layout { if mode { 82.0 } else { 54.0 } } else if mode { 104.0 } else { 80.0 }
+                let bw: f32 = if compact_layout { if mode { 62.0 } else { 38.0 } } else if mode { 104.0 } else { 80.0 }
                 v.button_box(name, name, .Fixed(bw), .Fixed(26.0), control(mut v, a.matches_only == mode), .Layout(mode))
             }
         }
@@ -334,19 +362,38 @@ priv fn map(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
 
 /// Everything on the map is paint on one node: thousands of cells cost no layout.
 priv fn vessels(a: App, mut v: ui.View<Msg>, cs: [Cell], from: ui.Rect, to: ui.Rect, full: ui.Rect, alpha: f32) {
-    let recent_on = a.recent_active()
+    vessels_for(a.disk, a.liquid, a.reading, a.matches_only, a.recent_active(), a.recent_only_active(), a.time, a.hover, a.picked, mut v, cs, from, to, full, alpha)
+}
+
+priv fn vessels_for(
+    d: Disk,
+    liquid: bool,
+    reading: bool,
+    matches_only: bool,
+    recent_on: bool,
+    recent_only: bool,
+    time: f32,
+    hover: Option<u32>,
+    picked: Option<u32>,
+    mut v: ui.View<Msg>,
+    cs: [Cell],
+    from: ui.Rect,
+    to: ui.Rect,
+    full: ui.Rect,
+    alpha: f32,
+) {
     for c in cs {
         let r = carry(c.at, from, to)
         let k = alpha * c.seen
         if k < 0.01 || !on_map(r, full) { continue }
-        if !a.liquid {
-            windows_cell(mut v, c, r, k, CellStyle { hot: a.hover == Option.Some(c.top) || a.picked == Option.Some(c.node), recent_mode: recent_on })
+        if !liquid {
+            windows_cell(mut v, c, r, k, CellStyle { hot: hover == Option.Some(c.top) || picked == Option.Some(c.node), recent_mode: recent_on })
             continue
         }
-        let _ = v.paint_rect(vessel_mark(c, r, k, a.hover == Option.Some(c.top) && c.node != REST, a.picked == Option.Some(c.node), a.time, recent_on))
+        let _ = v.paint_rect(vessel_mark(c, r, k, hover == Option.Some(c.top) && c.node != REST, picked == Option.Some(c.node), time, recent_on))
     }
     for c in cs {
-        if !a.liquid { break }
+        if !liquid { break }
         let freed = c.overlay == OVERLAY_FREED
         if c.group || (!freed && c.level < 0.12) || c.at.w * c.at.h < 700.0 { continue }
         let r = carry(c.at, from, to)
@@ -357,33 +404,33 @@ priv fn vessels(a: App, mut v: ui.View<Msg>, cs: [Cell], from: ui.Rect, to: ui.R
         let _ = v.paint_rect(halo_mark(r, alpha * c.seen * strength * (0.30 + 0.70 * size), false, halo_hue))
     }
     for c in cs {
-        if !a.liquid { break }
-        if a.picked == Option.Some(c.node) { let _ = v.paint_rect(halo_mark(carry(c.at, from, to), alpha * 0.6, true, 0)) }
+        if !liquid { break }
+        if picked == Option.Some(c.node) { let _ = v.paint_rect(halo_mark(carry(c.at, from, to), alpha * 0.6, true, 0)) }
     }
     for c in cs {
         if c.group && !c.head || !c.group && (c.at.w < 46.0 || c.at.h < 22.0) { continue }
         let r = carry(c.at, from, to)
         // A label on a moving cell cannot be read and only covers the others.
         let still = std.num.clamp(1.3 - c.off() * 14.0, 0.0, 1.0)
-        if on_map(r, full) && r.w > 40.0 && still > 0.02 { label(a, mut v, c, r, alpha * c.seen * still) }
+        if on_map(r, full) && r.w > 40.0 && still > 0.02 { label_for(d, reading, matches_only, recent_on, recent_only, mut v, c, r, alpha * c.seen * still) }
     }
 }
 
 priv fn on_map(r: ui.Rect, full: ui.Rect) -> bool { r.w >= 0.5 && r.h >= 0.5 && r.x < full.w && r.y < full.h && r.x + r.w > 0.0 && r.y + r.h > 0.0 }
 
-priv fn label(a: App, mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32) {
-    if !c.group && c.node != REST && r.w > 174.0 && r.h > 111.0 && a.disk.bloat(c.node) > 0 {
-        if a.disk.item_at(c.node) is .Some(ix) {
-            let item = a.disk.items[ix]
+priv fn label_for(d: Disk, reading: bool, matches_only: bool, recent_on: bool, recent_only: bool, mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32) {
+    if !c.group && c.node != REST && r.w > 174.0 && r.h > 111.0 && d.bloat(c.node) > 0 {
+        if d.item_at(c.node) is .Some(ix) {
+            let item = d.items[ix]
             let name = ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
             let meta = ui.Font.sized(12.0, ui.FACE_MEDIUM)
             let number = ui.Font.sized(if r.w > 260.0 && r.h > 150.0 { 36.0 } else { 24.0 }, SERIF)
             let inset: f32 = 14.0
             let room = r.w - 2.0 * inset
             let y = r.y + r.h - (if r.w > 260.0 && r.h > 150.0 { 100.0 } else { 85.0 })
-            let text = fit(mut v, title(a.disk, item), room, name, .Middle)
-            let age = if a.reading { "" } else { "  ·  ${age_text(item.age_days(a.disk.now))}" }
-            let detail = if item.kind == .Tree { "Git worktree" } else { a.disk.name(c.node) }
+            let text = fit(mut v, title(d, item), room, name, .Middle)
+            let age = if reading { "" } else { "  ·  ${age_text(item.age_days(d.now))}" }
+            let detail = if item.kind == .Tree { "Git worktree" } else { d.name(c.node) }
             let sub = fit(mut v, "$detail$age", room, meta, .Middle)
             let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(r.x + inset, y, room, 20.0), color: ink(BONE, alpha), font: name })
             let _ = v.paint_text(sub, ui.PaintText { at: ui.Rect.new(r.x + inset, y + 20.0, room, 18.0), color: ink(BONE, alpha * 0.80), font: meta })
@@ -401,11 +448,11 @@ priv fn label(a: App, mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32) {
     let wide = v.measure_text(bytes, small)
     let room = r.x + r.w - left - 7.0
     let side = c.group && room > wide + 60.0
-    let name = if c.node == REST { if a.recent_only_active() { "recent small files" } else if a.matches_only { "other matches" } else { "small files" } } else { chain_name(a.disk, c) }
+    let name = if c.node == REST { if recent_only { "recent small files" } else if matches_only { "other matches" } else { "small files" } } else { chain_name(d, c) }
     let text = fit(mut v, name, if side { room - wide - 10.0 } else { room }, f, .Middle)
     if text == "" || c.node == REST && text != name { return }
     let bright: f32 = if c.node == REST { 0.38 } else if c.overlay == OVERLAY_FREED { 1.0 } else if c.overlay == OVERLAY_KEPT { 0.48 } else if c.group { if outer { 0.92 } else { 0.62 } } else if c.level > 0.5 { 1.0 } else { 0.74 }
-    if c.overlay == OVERLAY_NONE && a.recent_active() && c.recent == 0.0 { bright *= 0.52 }
+    if c.overlay == OVERLAY_NONE && recent_on && c.recent == 0.0 { bright *= 0.52 }
     let line = size * 1.35
     { let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(left, top, room + 6.0, line), color: ink(BONE, alpha * bright), font: f }) }
     if side { let _ = v.paint_text(bytes, ui.PaintText { at: ui.Rect.new(r.x + r.w - 8.0 - wide, top + 0.5, wide + 2.0, line), color: ink(BONE, alpha * bright * 0.62), font: small }) }
@@ -422,6 +469,7 @@ priv fn chain_name(d: Disk, c: Cell) -> str {
 
 priv fn foot(a: App, mut v: ui.View<Msg>, w: f32) {
     v.row("foot", ui.Box { h: .Fixed(FOOT_H), align: .Center, gap: 10.0 }) { mut v =>
+        if a.compare.open { compare_foot(a, mut v, w); return }
         if a.flow.open || a.flow.replay {
             v.button_box("replay", if a.flow.overview { "Trace path" } else { "Replay path" }, .Fixed(86.0), .Fixed(26.0), control(mut v, false), .Replay)
             v.button_box("pause", if a.flow.paused { "Resume" } else { "Pause" }, .Fixed(64.0), .Fixed(26.0), control(mut v, false), .Pause)
@@ -1217,4 +1265,482 @@ priv fn remote_view(a: App, mut v: ui.View<Msg>) {
             v.button_box("cancel", "Cancel", .Fixed(84.0), .Fixed(36.0), control(mut v, false), .CloseRemote)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Dual-volume compare view, transfusion progress strip & transfer sheet
+// ---------------------------------------------------------------------------
+
+priv fn compare_workspace(a: App, mut v: ui.View<Msg>, mw: f32, mh: f32) {
+    let strip: f32 = if a.compare.transfer.is_some() { TRANSFUSION_H + 8.0 } else { 0.0 }
+    let panes_h = std.num.max(mh - strip, 140.0)
+    let (pw, ph) = a.split_pane_size()
+    v.col("compare_ws", ui.Box { w: .Fixed(mw), h: .Fixed(mh), gap: 8.0 }) { mut v =>
+        if a.compare.transfer is .Some(tx) {
+            transfusion_strip(a, tx, mut v, mw)
+        }
+        v.row("split_panes", ui.Box { w: .Fixed(mw), h: .Fixed(panes_h), gap: 0.0 }) { mut v =>
+            split_pane(a, .Left, mut v, pw, panes_h, ph)
+            // Divider between Left and Right panes.
+            v.stack("split_divider", ui.Box { w: .Fixed(SPLIT_GAP), h: .Fixed(panes_h) }) { mut v =>
+                let active_tx = a.compare.transfer_active()
+                let line_col = if active_tx { ink(FRESH, 0.72) } else { ink(0x4b3b3e, 0.65) }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(SPLIT_GAP * 0.5 - 1.0, 6.0, 2.0, panes_h - 12.0), radius: 1.0, fill: line_col })
+                if active_tx {
+                    let cy = panes_h * 0.5
+                    let glow_a = 0.55 + 0.35 * std.f32.sin(a.compare.pulse * 6.0)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, cy - 16.0, SPLIT_GAP - 2.0, 32.0), radius: 5.0, fill: ink(FRESH, glow_a) })
+                }
+            }
+            split_pane(a, .Right, mut v, pw, panes_h, ph)
+        }
+    }
+}
+
+priv fn transfusion_strip(a: App, tx: TransferRun, mut v: ui.View<Msg>, w: f32) {
+    let border_hex: u32 = match tx.state {
+        .Running => FRESH
+        .Done => 0x4ca66b
+        .Cancelled => 0xc48b47
+        .Failed => 0xd94b54
+    }
+    let box_style = v.style(ui.Style {
+        radius: 10.0, bg: .Some(ink(SOLID, 1.0)), border_w: 1.0, border: .Some(ink(border_hex, 0.85))
+        pad: ui.Insets.xy(12.0, 7.0)
+    })
+    let inner = w - 26.0
+    v.col("transfusion", ui.Box { w: .Fixed(w), h: .Fixed(TRANSFUSION_H), gap: 6.0, style: box_style }) { mut v =>
+        v.row("tx_top", ui.Box { w: .Fixed(inner), h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+            let dir = if tx.from == .Left { "Left → Right" } else { "Right → Left" }
+            let kind = "Copy"
+            let pill = v.style(ui.Style {
+                font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, radius: 5.0, pad: ui.Insets.xy(6.0, 2.0)
+                color: .Some(ink(BONE, 1.0)), bg: .Some(ink(if tx.state == .Running { 0x6b1220 } else { 0x33282b }, 1.0))
+            })
+            v.text("tx_dir", "$dir · $kind", pill)
+            let status_txt = if tx.state == .Running {
+                if tx.current_item.is_empty() { tx.src_name.clone() } else { tx.current_item.clone() }
+            } else { tx.summary.clone() }
+            let stat_str = if tx.bytes_total > 0 { "${size_text(tx.bytes_done)} / ${size_text(tx.bytes_total)} · ${tx.percent}%" } else { "${tx.percent}%" }
+            let stat_w = v.measure_text(stat_str, ui.Font.sized(12.0, ui.FACE_MEDIUM))
+            let btn_w: f32 = 72.0
+            let item_room = std.num.max(inner - 170.0 - stat_w - btn_w, 60.0)
+            v.text("tx_item", fit(mut v, status_txt, item_room, ui.Font.sized(12.0, ui.FACE_MEDIUM), .Middle), font(mut v, 12.0, ui.FACE_MEDIUM, 0.90))
+            v.space()
+            v.text("tx_bytes", stat_str, font(mut v, 12.0, ui.FACE_MEDIUM, 0.85))
+            if tx.state == .Running {
+                v.button_box("tx_cancel", if tx.cancelling { "Stopping…" } else { "Cancel" }, .Fixed(btn_w), .Fixed(22.0), control(mut v, false), .Compare(.CancelTransfer))
+            } else {
+                v.button_box("tx_dismiss", "Dismiss", .Fixed(btn_w), .Fixed(22.0), control(mut v, false), .Compare(.DismissTransfer))
+            }
+        }
+        v.stack("tx_bar", ui.Box {
+            w: .Fixed(inner), h: .Fixed(12.0)
+            style: v.style(ui.Style { radius: 6.0, clip_children: true, bg: .Some(ink(0x120d0f, 1.0)), border_w: 1.0, border: .Some(ink(0x402a2e, 1.0)) })
+        }) { mut v =>
+            let share = std.num.clamp(tx.percent.to_f32() / 100.0, 0.0, 1.0)
+            let visual_share = if tx.state == .Running { std.num.max(share, 0.06) } else if tx.state == .Done { 1.0 } else { share }
+            let fill_w = inner * visual_share
+            if tx.state == .Running {
+                let raw_phase = a.compare.pulse * 0.65 - std.f32.floor(a.compare.pulse * 0.65)
+                let flow_pos = if tx.from == .Left { raw_phase } else { 1.0 - raw_phase }
+                if a.liquid {
+                    let _ = v.paint_rect(transfusion_mark(inner, 12.0, visual_share, flow_pos, a.time))
+                } else {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, fill_w, 12.0), fill: ink(FRESH, 0.95) })
+                }
+                // Flowing arterial highlight traveling in the transfer direction.
+                let pulse_w = std.num.min(72.0, std.num.max(fill_w * 0.35, 24.0))
+                let px = flow_pos * std.num.max(fill_w - pulse_w, 1.0)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(px, 1.0, pulse_w, 10.0), radius: 5.0, fill: ink(0xff988a, 0.42) })
+            } else {
+                let col: u32 = match tx.state { .Done => 0x3b8f5a, .Cancelled => 0xb37b36, _ => 0xc43b47 }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, fill_w, 12.0), fill: ink(col, 0.95) })
+            }
+        }
+    }
+}
+
+priv fn split_pane(a: App, side: Side, mut v: ui.View<Msg>, pw: f32, panes_h: f32, ph: f32) {
+    let key = if side == .Left { "pane_left" } else { "pane_right" }
+    let map_key = if side == .Left { "pane_left_map" } else { "pane_right_map" }
+    v.col(key, ui.Box { w: .Fixed(pw), h: .Fixed(panes_h), gap: 0.0 }) { mut v =>
+        pane_header(a, side, mut v, pw)
+        if side == .Right && !a.compare.right.loaded() {
+            pane_empty_right(a, mut v, pw, ph)
+            return
+        }
+        let border_col = if a.compare.active == side { ink(0x98515a, 0.9) } else { ink(0x2d2225, 0.9) }
+        v.stack(map_key, ui.Box {
+            w: .Fixed(pw), h: .Fixed(ph)
+            style: v.style(ui.Style { clip_children: true, radius: 8.0, bg: .Some(ink(0x100b0d, 1.0)), border_w: 1.0, border: .Some(border_col) })
+        }) { mut v =>
+            pane_map(a, side, mut v, pw, ph)
+        }
+        v.on_input() { move e =>
+            match e.kind {
+                .Move => .Send(.Compare(.Hover { side, x: e.x, y: e.y }))
+                .Cancel => .Send(.Compare(.Leave(side)))
+                .Leave => .Send(.Compare(.Leave(side)))
+                .Down { button: .Left, .. } => .Send(.Compare(.Press { side, x: e.x, y: e.y }))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn pane_header(a: App, side: Side, mut v: ui.View<Msg>, pw: f32) {
+    let active = a.compare.active == side
+    let badge_label = if side == .Left { "LEFT" } else { "RIGHT" }
+    let badge_style = v.style(ui.Style {
+        font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, radius: 5.0, pad: ui.Insets.xy(5.0, 2.0)
+        color: .Some(ink(BONE, if active { 1.0 } else { 0.72 }))
+        bg: .Some(ink(if active { 0x6a1724 } else { SOLID }, 1.0))
+        hover_bg: .Some(ink(if active { 0x7e202f } else { LIFTED }, 1.0))
+    })
+    v.col("phead", ui.Box { w: .Fixed(pw), h: .Fixed(PANE_HEAD_H), gap: 2.0, pad: ui.Insets { bottom: 4.0 } }) { mut v =>
+        v.row("phead_top", ui.Box { w: .Fixed(pw), h: .Fixed(28.0), align: .Center, gap: 4.0 }) { mut v =>
+            v.button_box("badge", badge_label, .Fixed(46.0), .Fixed(22.0), badge_style, .Compare(.SelectSide(side)))
+            let focus = if side == .Left { a.focus } else { a.compare.right.focus }
+            let loaded = side == .Left || a.compare.right.loaded()
+            if loaded && focus != 0 {
+                v.button_box("up", "↑", .Fixed(24.0), .Fixed(22.0), control(mut v, false), .Compare(.Up(side)))
+            }
+            let right_compact = side == .Right && pw < 320.0
+            let nav_reserve: f32 = if side == .Right && !right_compact { if std.os.linux() { 206.0 } else { 34.0 } } else { 32.0 }
+            let crumb_w = std.num.max(pw - 52.0 - (if loaded && focus != 0 { 28.0 } else { 0.0 }) - nav_reserve, 40.0)
+            v.row("pcrumbs", ui.Box { w: .Fixed(crumb_w), h: .Fixed(24.0), align: .Center, gap: 2.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                if loaded { pane_crumbs(a, side, mut v, crumb_w) }
+                else { v.text("empty_lbl", "No folder selected", font(mut v, 12.0, ui.FACE_MEDIUM, 0.6)) }
+            }
+            v.space()
+            if side == .Right {
+                if !right_compact { pane_right_nav(a, mut v) }
+            } else if !a.busy && !a.navigating {
+                v.button_box("lrescan", "↻", .Fixed(26.0), .Fixed(22.0), control(mut v, false), .Rescan)
+            }
+        }
+        v.row("phead_meta", ui.Box { w: .Fixed(pw), h: .Fixed(22.0), align: .Center, gap: 6.0 }) { mut v =>
+            if side == .Right && a.compare.right.nav_note != "" {
+                let note = fit(mut v, a.compare.right.nav_note, pw - 70.0, ui.Font.sized(11.5, ui.FACE_MEDIUM), .Middle)
+                v.text("rnav_note", note, font(mut v, 11.5, ui.FACE_MEDIUM, 0.9))
+                v.button_box("rnav_dismiss", "Dismiss", .Fixed(58.0), .Fixed(20.0), control(mut v, false), .Compare(.DismissRightNav))
+                return
+            }
+            if side == .Right && pw < 320.0 { pane_right_nav(a, mut v); return }
+            let summary = pane_space_summary(a, side)
+            v.text("pmeta", fit(mut v, summary, pw - 4.0, ui.Font.sized(11.5, ui.FACE_REGULAR), .Middle), font(mut v, 11.5, ui.FACE_REGULAR, 0.68))
+        }
+    }
+}
+
+priv fn pane_space_summary(a: App, side: Side) -> str {
+    let reading = if side == .Left { a.reading } else { a.compare.right.reading }
+    if reading {
+        let took = if side == .Left { a.took } else { a.compare.right.took }
+        return "Scanning… ${fixed(took.to_f64(), 1)} s"
+    }
+    if side == .Right && !a.compare.right.loaded() { return "Choose Folder…, Home, or Volumes to compare" }
+    let d: view Disk = if side == .Left { a.disk } else { a.compare.right.disk }
+    let focus = if side == .Left { a.focus } else { a.compare.right.focus }
+    let sp = if side == .Left { a.space } else { a.compare.right.space }
+    let out = "${size_text(d.bytes(focus))} shown"
+    if sp.total > 0 { out.push("  ·  ${size_text(sp.free)} free of ${size_text(sp.total)}") }
+    let ratio = a.pane_scale_ratio(side)
+    if a.compare.shared_scale && ratio < 0.995 {
+        let pct = std.num.max(1u64, (ratio * 100.0 + 0.5).to_u64())
+        out.push("  ·  $pct% scale")
+    }
+    out
+}
+
+priv fn pane_crumbs(a: App, side: Side, mut v: ui.View<Msg>, w: f32) {
+    let d: view Disk = if side == .Left { a.disk } else { a.compare.right.disk }
+    let focus = if side == .Left { a.focus } else { a.compare.right.focus }
+    let place = if side == .Left { a.place } else { a.compare.right.place }
+    let chain: Vec<u32> = [focus]
+    while chain[chain.len() - 1] != 0 { chain.push(d.parent(chain[chain.len() - 1])) }
+    chain.reverse()
+    let link = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ink(BONE, 0.78)), hover_color: .Some(ink(BONE, 1.0)), radius: 5.0, pad: ui.Insets.xy(4.0, 2.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(LIFTED, 1.0)) })
+    let here = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ink(BONE, 0.96)), pad: ui.Insets.xy(4.0, 2.0) })
+    let visible = std.num.min(chain.len(), std.num.max(1u64, (w / 84.0).to_u64()))
+    let each = std.num.max(w / visible.to_f32() - 16.0, 32.0)
+    let face = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let root_name = if place == "~" { "~" } else if d.root == "/" { "/" } else { d.name(0) }
+    v.button_styled("proot", fit(mut v, root_name, each, face, .Middle), if chain.len() == 1 { here } else { link }, .Compare(.Go { side, node: 0 }))
+    let first = chain.len() - visible + 1
+    for i in first..chain.len() {
+        let short = fit(mut v, d.name(chain[i]), each, face, .Middle)
+        v.text("psep$i", if i > 1 && i == first { "…›" } else { "›" }, font(mut v, 12.0, ui.FACE_REGULAR, 0.35))
+        if i + 1 == chain.len() { v.text("phere", short, here) }
+        else { v.button_styled("pc$i", short, link, .Compare(.Go { side, node: chain[i] })) }
+    }
+}
+
+priv fn pane_right_nav(a: App, mut v: ui.View<Msg>) {
+    if a.compare.right.navigating {
+        v.text("rnav_wait", "Loading…", font(mut v, 11.5, ui.FACE_MEDIUM, 0.72))
+        return
+    }
+    if std.os.linux() {
+        v.col("rvolumes", ui.Box { w: .Fixed(62.0), h: .Fixed(22.0), gap: 4.0 }) { mut v =>
+            v.button_box("rvol_btn", "Volumes", .Fill, .Fixed(22.0), control(mut v, a.compare.right.volumes.is_some()), .Compare(.VolumesRight))
+            v.describe(if a.compare.right.volumes.is_some() { ui.EXPANDED } else { 0u8 }, "")
+            let .Some(mounts) = a.compare.right.volumes else { return }
+            let style = v.style(ui.Style { bg: .Some(ink(SOLID, 1.0)), border_w: 1.0, border: .Some(ink(LIFTED, 1.0)), radius: 8.0, overlay: true })
+            let height = std.num.min(mounts.len(), 8u64).to_f32() * 30.0 + 8.0
+            v.col("rmount_menu", ui.Box { w: .Fixed(250.0), h: .Fixed(height), pad: ui.Insets.all(4.0), style }) { mut v =>
+                v.scroll("rmount_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    for i in 0..mounts.len() {
+                        let path = mounts[i].path
+                        let single_line = path.replace("\n", "␊").replace("\t", "␉")
+                        let label = if path == "/" { "Filesystem (/)" } else { fit(mut v, single_line, 222.0, ui.Font.sized(12.0, ui.FACE_SEMIBOLD), .Middle) }
+                        v.button_box("rmount$i", label, .Fill, .Fixed(30.0), control(mut v, a.compare.right.disk.root == path), .Compare(.MountRight(i)))
+                    }
+                }
+            }
+        }
+        v.button_box("rhome", "Home", .Fixed(46.0), .Fixed(22.0), control(mut v, a.compare.right.place == "~"), .Compare(.HomeRight))
+        v.button_box("rbrowse", "Folder…", .Fixed(58.0), .Fixed(22.0), control(mut v, false), .Compare(.BrowseRight))
+    }
+    if a.compare.right.loaded() && !a.compare.transfer_active() {
+        v.button_box("rrescan", "↻", .Fixed(26.0), .Fixed(22.0), control(mut v, false), .Compare(.RescanRight))
+    }
+}
+
+priv fn pane_empty_right(a: App, mut v: ui.View<Msg>, pw: f32, ph: f32) {
+    let style = v.style(ui.Style { radius: 8.0, bg: .Some(ink(0x120d0f, 1.0)), border_w: 1.0, border: .Some(ink(0x34272a, 1.0)), pad: ui.Insets.all(20.0) })
+    v.col("right_empty", ui.Box { w: .Fixed(pw), h: .Fixed(ph), align: .Center, gap: 12.0, style }) { mut v =>
+        v.space()
+        v.text("re_title", "Second Volume / Folder", font(mut v, 17.0, ui.FACE_SEMIBOLD, 0.94))
+        v.text("re_sub", "Compare side-by-side and copy folders.", font(mut v, 12.5, ui.FACE_REGULAR, 0.68))
+        if std.os.linux() {
+            v.row("re_btns", ui.Box { gap: 4.0, h: .Fixed(32.0), align: .Center }) { mut v =>
+                v.button_box("re_folder", "Folder…", .Fixed(65.0), .Fixed(30.0), control(mut v, true), .Compare(.BrowseRight))
+                v.button_box("re_home", "Home", .Fixed(48.0), .Fixed(30.0), control(mut v, false), .Compare(.HomeRight))
+                v.button_box("re_vols", "Volumes", .Fixed(64.0), .Fixed(30.0), control(mut v, false), .Compare(.VolumesRight))
+            }
+        }
+        v.space()
+    }
+}
+
+priv fn pane_map(a: App, side: Side, mut v: ui.View<Msg>, pw: f32, ph: f32) {
+    let (mw, mh) = a.pane_map_size(side)
+    let full = ui.Rect.new(0.0, 0.0, mw, mh)
+    let d: view Disk = if side == .Left { a.disk } else { a.compare.right.disk }
+    let reading = if side == .Left { a.reading } else { a.compare.right.reading }
+    let focus = if side == .Left { a.focus } else { a.compare.right.focus }
+    let cs: [Cell] = if side == .Left { a.cells.view_of() } else { a.compare.right.cells.view_of() }
+    let past: [Cell] = if side == .Left { a.past.view_of() } else { a.compare.right.past.view_of() }
+    let zoom = if side == .Left { a.zoom } else { a.compare.right.zoom }
+    let inward = if side == .Left { a.inward } else { a.compare.right.inward }
+    let gate = if side == .Left { a.gate } else { a.compare.right.gate }
+    let hover = if side == .Left { a.hover } else { a.compare.right.hover }
+    let picked = if side == .Left { a.picked } else { a.compare.right.picked }
+    if cs.is_empty() && !reading {
+        let text = if a.matches_only { "No matches here" } else if d.bytes(focus) == 0 { "Empty folder" } else { "${size_text(d.bytes(focus))} in small files" }
+        let f = ui.Font.sized(13.5, ui.FACE_MEDIUM)
+        let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new((pw - v.measure_text(text, f)) * 0.5, ph * 0.45, pw, 24.0), color: ink(BONE, 0.72), font: f })
+        return
+    }
+    if zoom >= 1.0 {
+        vessels_for(d, a.liquid, reading, a.matches_only, side == .Left && a.recent_active(), side == .Left && a.recent_only_active(), a.time, hover, picked, mut v, cs, full, full, full, 1.0)
+    } else {
+        let left = 1.0 - zoom
+        let e = 1.0 - left * left * left * left
+        let depth = if inward { e } else { 1.0 - e }
+        let frame_r = between(gate, full, depth)
+        let (inner, outer) = if inward { (cs, past) } else { (past, cs) }
+        vessels_for(d, a.liquid, reading, a.matches_only, side == .Left && a.recent_active(), side == .Left && a.recent_only_active(), a.time, hover, picked, mut v, outer, gate, frame_r, full, (1.0 - depth) * (1.0 - depth))
+        vessels_for(d, a.liquid, reading, a.matches_only, side == .Left && a.recent_active(), side == .Left && a.recent_only_active(), a.time, hover, picked, mut v, inner, full, frame_r, full, std.num.min(1.0, depth * 1.6))
+    }
+    if mh + 18.0 < ph {
+        let rem_y = mh + 4.0
+        let rem_h = ph - rem_y - 4.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(4.0, rem_y, pw - 8.0, rem_h), radius: 6.0, fill: ink(0x161012, 0.75), border_w: 1.0, border_color: ink(0x2d2225, 0.8) })
+        let pct = std.num.max(1u64, (a.pane_scale_ratio(side) * 100.0 + 0.5).to_u64())
+        let note = "Shared scale · $pct% of peer pane"
+        let f = ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        let _ = v.paint_text(note, ui.PaintText { at: ui.Rect.new((pw - v.measure_text(note, f)) * 0.5, rem_y + rem_h * 0.5 - 8.0, pw, 20.0), color: ink(BONE, 0.52), font: f })
+    }
+}
+
+priv fn transfer_sheet(a: App, plan: TransferPlan, mut v: ui.View<Msg>, mw: f32, mh: f32) {
+    let sheet_w = std.num.min(mw - 24.0, 680.0)
+    let inner = sheet_w - 40.0
+    let card_style = v.style(ui.Style {
+        radius: 12.0, bg: .Some(ink(SOLID, 1.0)), border_w: 1.0, border: .Some(ink(0x52343a, 1.0))
+        pad: ui.Insets.all(20.0)
+    })
+    v.col("tx_sheet_wrap", ui.Box { w: .Fixed(mw), h: .Fixed(mh), align: .Center }) { mut v =>
+        v.space()
+        v.col("tx_sheet", ui.Box { w: .Fixed(sheet_w), gap: 12.0, style: card_style }) { mut v =>
+            let dir = if plan.from == .Left { "Left → Right" } else { "Right → Left" }
+            v.row("tx_sh_head", ui.Box { w: .Fixed(inner), align: .Center, gap: 10.0 }) { mut v =>
+                v.text("tx_sh_title", "Confirm Transfer  ·  $dir", font(mut v, 19.0, ui.FACE_SEMIBOLD, 1.0))
+                v.space()
+                v.button_box("tx_sh_close", "Cancel", .Fixed(70.0), .Fixed(28.0), control(mut v, false), .Compare(.CancelDraft))
+            }
+            let box_s = v.style(ui.Style { radius: 8.0, bg: .Some(ink(0x130d0f, 1.0)), border_w: 1.0, border: .Some(ink(0x322427, 1.0)), pad: ui.Insets.all(12.0) })
+            v.col("tx_paths", ui.Box { w: .Fixed(inner), gap: 6.0, style: box_s }) { mut v =>
+                let kind_lbl = if plan.src_is_dir { "Folder" } else { "File" }
+                v.text("tx_src_lbl", "Source ($kind_lbl · ${size_text(plan.src_bytes)})", font(mut v, 11.5, ui.FACE_SEMIBOLD, 0.68))
+                v.text_box("tx_src_val", plan.src_path, .Fixed(inner - 26.0), .Hug, font(mut v, 12.5, ui.FACE_MONO, 0.96))
+                v.spacer("tx_sp1", .Fill, .Fixed(4.0))
+                v.text("tx_dst_lbl", "Destination folder", font(mut v, 11.5, ui.FACE_SEMIBOLD, 0.68))
+                v.text_box("tx_dst_val", if plan.dst_dir.is_empty() { "(none loaded)" } else { plan.dst_dir.clone() }, .Fixed(inner - 26.0), .Hug, font(mut v, 12.5, ui.FACE_MONO, 0.90))
+                v.spacer("tx_sp2", .Fill, .Fixed(4.0))
+                v.text("tx_tgt_lbl", "Target path", font(mut v, 11.5, ui.FACE_SEMIBOLD, 0.68))
+                v.text_box("tx_tgt_val", if plan.target_path.is_empty() { "(unavailable)" } else { plan.target_path.clone() }, .Fixed(inner - 26.0), .Hug, font(mut v, 12.5, ui.FACE_MONO, 0.96))
+                if plan.dst_space.total > 0 {
+                    v.text("tx_space", "Destination free space: ${size_text(plan.dst_space.free)} of ${size_text(plan.dst_space.total)}", font(mut v, 12.0, ui.FACE_REGULAR, 0.72))
+                }
+            }
+            if plan.checking {
+                v.text("tx_checking", "Running pre-flight safety checks…", font(mut v, 13.0, ui.FACE_MEDIUM, 0.85))
+            } else if !plan.blocker.is_empty() {
+                let err_s = v.style(ui.Style { radius: 8.0, bg: .Some(ink(0x361118, 1.0)), border_w: 1.0, border: .Some(ink(FRESH, 0.9)), pad: ui.Insets.all(10.0) })
+                v.col("tx_blocker", ui.Box { w: .Fixed(inner), style: err_s }) { mut v =>
+                    v.text_box("tx_err_msg", "Blocked: ${plan.blocker}", .Fixed(inner - 22.0), .Hug, font(mut v, 13.0, ui.FACE_SEMIBOLD, 1.0))
+                }
+            } else {
+                if !plan.warning.is_empty() {
+                    let warn_s = v.style(ui.Style { radius: 8.0, bg: .Some(ink(0x332412, 1.0)), border_w: 1.0, border: .Some(ink(0xd49440, 0.9)), pad: ui.Insets.all(10.0) })
+                    v.col("tx_warn", ui.Box { w: .Fixed(inner), style: warn_s }) { mut v =>
+                        v.text_box("tx_warn_msg", "Warning: ${plan.warning}", .Fixed(inner - 22.0), .Hug, font(mut v, 12.5, ui.FACE_MEDIUM, 0.96))
+                    }
+                }
+                let ok_msg = "Pre-flight checks passed. Existing source will remain untouched."
+                v.text_box("tx_ok_msg", ok_msg, .Fixed(inner), .Hug, font(mut v, 12.5, ui.FACE_REGULAR, 0.82))
+            }
+            v.row("tx_actions", ui.Box { w: .Fixed(inner), gap: 10.0, align: .Center }) { mut v =>
+                v.button_box("tx_cancel_btn", "Cancel", .Fixed(88.0), .Fixed(34.0), control(mut v, false), .Compare(.CancelDraft))
+                v.space()
+                let can_go = !plan.checking && plan.blocker.is_empty() && !a.compare.transfer_active()
+                let confirm_label = "Confirm Copy"
+                let confirm_style = v.style(ui.Style {
+                    radius: 8.0, font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, pad: ui.Insets.xy(12.0, 6.0)
+                    opacity: if can_go { 1.0 } else { 0.38 }
+                    color: .Some(ink(BONE, 1.0)), bg: .Some(ink(if can_go { FRESH } else { 0x452d31 }, 1.0))
+                    hover_bg: .Some(ink(if can_go { 0xec2a40 } else { 0x452d31 }, 1.0))
+                })
+                v.button_box("tx_confirm_btn", confirm_label, .Fixed(176.0), .Fixed(34.0), confirm_style, .Compare(.ConfirmTransfer))
+            }
+        }
+        v.space()
+    }
+}
+
+priv fn compare_panel(a: App, mut v: ui.View<Msg>) {
+    let inner = PANEL_W - 44.0
+    let side = a.compare.active
+    let pane_name = if side == .Left { "Left pane" } else { "Right pane" }
+    let d: view Disk = if side == .Left { a.disk } else { a.compare.right.disk }
+    let loaded = side == .Left || a.compare.right.loaded()
+    let focus = if side == .Left { a.focus } else { a.compare.right.focus }
+    let picked = if side == .Left { a.picked } else { a.compare.right.picked }
+    let other_loaded = if side == .Left { a.compare.right.loaded() } else { true }
+    v.col("panel", ui.Box { w: .Fixed(PANEL_W), h: .Fill, pad: ui.Insets { left: 22.0, top: 18.0, right: 22.0, bottom: 18.0 }, gap: 10.0 }) { mut v =>
+        v.row("cp_head", ui.Box { w: .Fixed(inner), align: .Center, gap: 6.0 }) { mut v =>
+            v.text("cp_title", "Dual-Volume Compare", font(mut v, 15.0, ui.FACE_SEMIBOLD, 0.96))
+            v.space()
+            v.text("cp_side", pane_name, font(mut v, 12.0, ui.FACE_MEDIUM, 0.72))
+        }
+        v.row("cp_switch", ui.Box { w: .Fixed(inner), gap: 6.0, h: .Fixed(28.0) }) { mut v =>
+            let half = (inner - 6.0) * 0.5
+            v.button_box("sel_left", "Left pane", .Fixed(half), .Fixed(26.0), control(mut v, side == .Left), .Compare(.SelectSide(.Left)))
+            v.button_box("sel_right", "Right pane", .Fixed(half), .Fixed(26.0), control(mut v, side == .Right), .Compare(.SelectSide(.Right)))
+        }
+        if loaded {
+            v.text("cp_total", size_text(d.bytes(focus)), font(mut v, 34.0, SERIF, 1.0))
+            v.text("cp_path", fit(mut v, d.path(focus), inner, ui.Font.sized(11.5, ui.FACE_MONO), .Front), font(mut v, 11.5, ui.FACE_MONO, 0.66))
+        } else {
+            v.text("cp_empty", "Choose a second folder or volume in the Right pane to compare and transfer.", font(mut v, 13.0, ui.FACE_REGULAR, 0.74))
+            return
+        }
+        if picked is .Some(node) {
+            let s = v.style(ui.Style { radius: 12.0, bg: .Some(ink(SOLID, 1.0)), pad: ui.Insets.all(14.0), border_w: 1.0, border: .Some(ink(0x473337, 1.0)) })
+            let card_w = inner - 30.0
+            let plain = v.style(ui.Style { radius: 8.0, font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), text_trim: .Cap, pad: ui.Insets.xy(4.0, 4.0), color: .Some(ink(BONE, 0.92)), bg: .Some(ink(0x332a2c, 1.0)), hover_bg: .Some(ink(0x453a3c, 1.0)) })
+            v.col("cp_card", ui.Box { w: .Fixed(inner), style: s, gap: 6.0 }) { mut v =>
+                v.row("cp_ctop", ui.Box { w: .Fixed(card_w), align: .Center, gap: 6.0 }) { mut v =>
+                    let kind_txt = if d.item_at(node) is .Some(ix) { d.items[ix].kind.label() } else if d.is_dir(node) { "Folder" } else { "File" }
+                    v.text("cp_kind", kind_txt, font(mut v, 12.0, ui.FACE_MEDIUM, 0.72))
+                    v.space()
+                    if d.is_dir(node) {
+                        v.button_box("cp_open", "Open", .Fixed(50.0), .Fixed(22.0), plain, .Compare(.OpenPicked(side)))
+                    }
+                    v.button_box("cp_close", "Close", .Fixed(48.0), .Fixed(22.0), plain, .Compare(.Up(side)))
+                }
+                v.text("cp_name", fit(mut v, d.name(node), card_w, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), .Middle), font(mut v, 15.0, ui.FACE_SEMIBOLD, 1.0))
+                v.text("cp_where", fit(mut v, d.path(node), card_w, ui.Font.sized(11.5, ui.FACE_MONO), .Front), font(mut v, 11.5, ui.FACE_MONO, 0.68))
+                v.text("cp_size", size_text(d.bytes(node)), font(mut v, 28.0, SERIF, 1.0))
+                let managed = is_managed_source(d, node, d.path(node))
+                if managed {
+                    v.text("cp_managed", "Package-managed or review-only · transfer blocked", font(mut v, 12.0, ui.FACE_MEDIUM, 0.85))
+                } else if !other_loaded {
+                    v.text("cp_need_dst", "Load a destination in the other pane to transfer.", font(mut v, 12.0, ui.FACE_REGULAR, 0.72))
+                } else if a.compare.transfer_active() {
+                    v.text("cp_tx_busy", "Transfer in progress…", font(mut v, 12.0, ui.FACE_MEDIUM, 0.82))
+                } else {
+                    let copy_lbl = if side == .Left { "Copy to Right →" } else { "← Copy to Left" }
+                    v.button_box("cp_copy", copy_lbl, .Fixed(card_w), .Fixed(30.0), plain, .Compare(.ProposeTransfer { from: side, mode: .Copy }))
+                }
+            }
+        } else {
+            v.text("cp_hint", "Click any folder or file to select for transfer. Double-click a folder to drill in.", font(mut v, 12.5, ui.FACE_REGULAR, 0.70))
+        }
+        // Largest children in the active pane's current focus for quick picking.
+        let kids: Vec<u32> = []
+        let child = d.nodes[focus.to_u64()].first
+        while child != NONE {
+            if d.bytes(child) > 0 { kids.push(child) }
+            child = d.nodes[child.to_u64()].next
+        }
+        kids.sort_by { (x: u32, y: u32) -> Ordering => d.bytes(y).cmp(d.bytes(x)) }
+        let show = std.num.min(kids.len(), 8u64)
+        if show > 0 {
+            v.text("cp_list_h", "Largest in current folder", font(mut v, 12.0, ui.FACE_SEMIBOLD, 0.82))
+            v.scroll("cp_kids", ui.Box { w: .Fixed(inner), h: .Fill }) { mut v =>
+                for i in 0..show {
+                    let kn = kids[i]
+                    let is_sel = picked == Option.Some(kn)
+                    let row_s = v.style(ui.Style { radius: 6.0, bg: .Some(ink(if is_sel { 0x452229 } else { SOLID }, 0.9)), hover_bg: .Some(ink(LIFTED, 1.0)), pad: ui.Insets.xy(8.0, 4.0) })
+                    v.row("cp_kid$kn", ui.Box { w: .Fixed(inner), h: .Fixed(30.0), align: .Center, gap: 6.0, style: row_s }) { mut v =>
+                        v.on_click(.Compare(.PickNode { side, node: kn }))
+                        v.text("kname", fit(mut v, d.name(kn), inner - 92.0, ui.Font.sized(12.5, ui.FACE_MEDIUM), .Middle), font(mut v, 12.5, ui.FACE_MEDIUM, 0.94))
+                        v.space()
+                        v.text("ksize", size_text(d.bytes(kn)), font(mut v, 12.0, ui.FACE_MEDIUM, 0.74))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn compare_foot(a: App, mut v: ui.View<Msg>, w: f32) {
+    let left = "Click to select · Double-click a folder to open · Transfers always confirm first."
+    let right = ""
+    if a.compare.right.mouse is .Some(at) && a.compare.right.loaded() {
+        if pane_target(a.compare.right.disk, a.compare.right.cells, at.0, at.1) is .Some(i) {
+            let node = a.compare.right.cells[i].node
+            if node != REST {
+                left = "Right: ${a.compare.right.disk.path(node)}"
+                right = size_text(a.compare.right.disk.bytes(node))
+            }
+        }
+    } else if a.mouse is .Some(at) {
+        if pane_target(a.disk, a.cells, at.0, at.1) is .Some(i) {
+            let node = a.cells[i].node
+            if node != REST {
+                left = "Left: ${a.disk.path(node)}"
+                right = size_text(a.disk.bytes(node))
+            }
+        }
+    }
+    let f = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    v.text("cfoot_l", fit(mut v, left, w - v.measure_text(right, f) - 24.0, f, .Front), font(mut v, 12.0, ui.FACE_REGULAR, 0.65))
+    v.space()
+    v.text("cfoot_r", right, font(mut v, 12.0, ui.FACE_MEDIUM, 0.86))
 }

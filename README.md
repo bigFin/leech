@@ -34,6 +34,12 @@ The Linux scan lists the Nix store, Cargo registry and Git downloads, Flatpak in
 
 For local development with Blood 0.0.22 already installed, run `nix develop`, then `blood pkg fetch` and `blood test`.
 
+### Compare folders and scan over SSH
+
+On Linux, choose **Split** and load a second folder or volume on the right. **Shared scale** sizes the maps in proportion to their contents. Select a file or folder to copy it to the folder open in the other pane. Leech verifies the copy before making it visible, refuses to overwrite an existing target, and leaves the source in place. Moving is disabled. Package-managed paths are not eligible for copy. Copy is not a full filesystem backup: it does not promise to preserve hard links or all metadata.
+
+Use **Remote…** to scan a host that already has Leech installed, or launch with `leech --ssh user@host:/path`. The connection uses your SSH configuration in batch mode. Remote scans are read-only: they cannot start local cleanup, copies, or split comparisons. Recent-file filters also work in a remote scan.
+
 ### Inspect Nix storage
 
 Select **Nix store** in the search row to see what keeps store paths alive. **Refresh** (Ctrl+R) takes a new snapshot. **Back to map** (Esc) returns to the same search. The report covers the local store regardless of the folder on the map. It uses the host’s Nix commands and never deletes a generation or runs a collection.
@@ -51,6 +57,8 @@ A closure includes its dependencies, so adding closure sizes counts shared paths
 Open **Nix store → What if?** and select old generations or persistent root links. Search and page through the list without losing your selection. **Selected** shows just your choices. Optionally enter a package name or store path, then select **Preview**. Use **Edit selection** to compare another combination. Refresh clears the selection.
 
 The preview counts each path once and subtracts everything reachable from remaining roots. Another link to the same target can keep an entire closure alive. The result estimates newly unrooted NAR bytes, separate from garbage already eligible for collection. Nix retention settings and processes can affect actual collection. The preview never modifies the store. It skips active and unverified generations and rejects stale selections.
+
+Use **Show on map** to highlight paths the preview would free. Build `.#without-nix-report` if you do not want to bundle the report helper.
 
 For the full list of paths, repeat `--exclude-root` with the exact aliases from your report. Replace these example generation numbers with your own:
 

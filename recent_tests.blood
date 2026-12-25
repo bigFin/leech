@@ -199,8 +199,8 @@ test "recent highlight mode, presets, recent-only filtering, and zero change whe
             assert c.recent == 1.0 && c.goal == 1.0
             let mark = vessel_mark(c, c.rect, 1.0, false, false, 0.0, true)
             assert mark.border_color.b < -0.5 && mark.border_color.b > -1024.5
-            let halo = halo_mark(c.rect, 0.5, false, true)
-            assert halo.fill.b == 1.0
+            let halo = halo_mark(c.rect, 0.5, false, 2)
+            assert halo.fill.b == 2.0
         }
         if c.node == 4 {
             saw_old_cell = true

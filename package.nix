@@ -105,6 +105,7 @@ pkgs.llvmPackages.stdenv.mkDerivation {
       lib.makeBinPath (
         lib.optionals withNixReport [ report ]
         ++ [
+          pkgs.coreutils
           pkgs.git
           pkgs.glib
           pkgs.xdg-utils

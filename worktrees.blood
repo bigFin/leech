@@ -22,7 +22,7 @@ priv fn output(cmd: std.sys.Command) -> Option<str> needs { std.sys.Process } {
 
 fn git_command(path: str, args: Vec<str>) -> std.sys.Command {
     let win = std.os.target_os() == 2
-    let cmd = std.sys.command(if win { "C:\\Program Files\\Git\\cmd\\git.exe" } else { "/usr/bin/env" })
+    let cmd = std.sys.command(if win { "C:\\Program Files\\Git\\cmd\\git.exe" } else if std.os.target_os() == 1 { "/usr/bin/env" } else { "env" })
     if win {
         std.sys.arg(mut cmd, "--no-lazy-fetch")
     } else {

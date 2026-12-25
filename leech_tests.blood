@@ -581,11 +581,11 @@ priv fn run_mock_review(move replies: std.Map<str, MockReply>, online: bool) -> 
     }
 }
 
-test "Linux git checks use /usr/bin/env and PATH git without --no-lazy-fetch" {
+test "Linux git checks use env and git from PATH without --no-lazy-fetch" {
     let cmd = git_command("/work/side", ["status"])
     assert cmd.args.contains("--no-optional-locks") && cmd.args.contains("status")
     if std.os.linux() {
-        assert cmd.program == "/usr/bin/env"
+        assert cmd.program == "env"
         assert cmd.args.len() >= 4
         assert cmd.args[0] == "GIT_NO_LAZY_FETCH=1"
         assert cmd.args[1] == "GIT_ALLOW_PROTOCOL="

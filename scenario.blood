@@ -148,10 +148,11 @@ fn Scenario.filter_roots(mut s: Scenario) {
 }
 
 fn App.scenario_map_action(mut a: App, action: ScenarioAction) {
+    if a.is_remote() { return }
     match action {
         .ClearOverlay => {
             a.scenario = Scenario {}
-            if a.w > 0.0 && a.h > 0.0 { a.lay_out(false) } else { a.apply_overlay() }
+            if a.w > 0.0 && a.h > 0.0 { a.lay_out(false); a.compare_layout_right() } else { a.apply_overlay() }
         }
         .OpenWhatIf => {
             if !std.os.linux() || !a.nix_available || a.navigating || (a.busy && !a.reading) { return }
@@ -216,7 +217,7 @@ fn App.scenario_action(mut a: App, action: ScenarioAction) {
         a.scenario.overlay_active = true
         a.nix_open = false
         a.scenario.open = false
-        if a.w > 0.0 && a.h > 0.0 { a.lay_out(false) } else { a.apply_overlay() }
+        if a.w > 0.0 && a.h > 0.0 { a.lay_out(false); a.compare_layout_right() } else { a.apply_overlay() }
         return
     }
     if action is .ClearOverlay {

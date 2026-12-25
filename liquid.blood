@@ -54,6 +54,16 @@ priv fn category_mark(b: Bar, k: Kind, w: f32, dim: f32, time: f32) -> ui.PaintR
     }
 }
 
+/// Animated liquid fill for the dual-pane transfusion progress bar.
+priv fn transfusion_mark(w: f32, h: f32, share: f32, pulse: f32, time: f32) -> ui.PaintRect {
+    ui.PaintRect {
+        at: ui.Rect.new(0.0, 0.0, w, h), material: VESSEL, radius: std.num.clamp(pulse, 0.0, 1.0)
+        border_w: 1.0 + time - std.f32.floor(time / 8.0) * 8.0
+        fill: ui.Color { r: std.num.clamp(share, 0.0, 1.0), g: 0.0, b: 0.0, a: 1.0 }
+        border_color: ui.Color { r: 0.0, g: 0.85, b: 1024.0 + 17.0, a: 1.0 }
+    }
+}
+
 priv fn halo_mark(r: ui.Rect, strength: f32, white: bool, hue: u8) -> ui.PaintRect {
     ui.PaintRect {
         at: ui.Rect.new(r.x - REACH, r.y - REACH, r.w + 2.0 * REACH, r.h + 2.0 * REACH), material: HALO
