@@ -1,0 +1,79 @@
+/// Recent-files time window, checkpointing, and human-readable modification age formatting.
+namespace leech
+
+@derive(Copy, Eq) pub enum RecentWindow {
+    Off
+    Hour1
+    Hours24
+    Days7
+    Days30
+    SinceCheckpoint(u64)
+}
+
+pub fn RecentWindow.active(w: RecentWindow) -> bool { !(w is .Off) }
+
+/// Unix-second cutoff for files to count as recent. Returns `0` when `Off`.
+/// Clamps active cutoffs to at least `1` so unknown timestamps (`0`) never match.
+pub fn RecentWindow.cutoff(w: RecentWindow, now: u64) -> u64 {
+    match w {
+        .Off => 0
+        .Hour1 => std.num.max(now.saturating_sub(3600), 1u64)
+        .Hours24 => std.num.max(now.saturating_sub(86_400), 1u64)
+        .Days7 => std.num.max(now.saturating_sub(7 * 86_400), 1u64)
+        .Days30 => std.num.max(now.saturating_sub(30 * 86_400), 1u64)
+        .SinceCheckpoint(ts) => std.num.max(ts, 1u64)
+    }
+}
+
+pub fn RecentWindow.label(w: RecentWindow) -> str {
+    match w {
+        .Off => "Off"
+        .Hour1 => "1h"
+        .Hours24 => "24h"
+        .Days7 => "7d"
+        .Days30 => "30d"
+        .SinceCheckpoint(_) => "Since mark"
+    }
+}
+
+pub fn RecentWindow.next(w: RecentWindow) -> RecentWindow {
+    match w {
+        .Off => .Hour1
+        .Hour1 => .Hours24
+        .Hours24 => .Days7
+        .Days7 => .Days30
+        .Days30 => .Off
+        .SinceCheckpoint(_) => .Off
+    }
+}
+
+pub const RECENT_PRESETS: [RecentWindow; 5] = [.Off, .Hour1, .Hours24, .Days7, .Days30]
+
+@derive(Copy, Eq) pub struct RecentFilter {
+    window: RecentWindow = .Off
+    recent_only: bool = false
+    checkpoint: u64 = 0
+}
+
+pub fn RecentFilter.active(r: RecentFilter) -> bool { r.window.active() }
+pub fn RecentFilter.cutoff(r: RecentFilter, now: u64) -> u64 { r.window.cutoff(now) }
+pub fn RecentFilter.only(r: RecentFilter) -> bool { r.window.active() && r.recent_only }
+
+/// Compact summary for the header strip when a recent window is active, e.g. `"24h · 1.4 GB new"`.
+pub fn recent_summary(r: RecentFilter, recent_bytes: u64) -> str {
+    if !r.active() { return "" }
+    "${r.window.label()} · ${size_text(recent_bytes)} new"
+}
+
+/// Human-readable modification age for the inspector panel, e.g. `"Modified 12m ago"` or `"Modified 2d ago"`.
+pub fn modified_age_text(mtime: u64, now: u64) -> str {
+    if mtime == 0 { return "" }
+    let age = now.saturating_sub(mtime)
+    if age < 60 { return "Modified just now" }
+    if age < 3600 { return "Modified ${age / 60}m ago" }
+    if age < 86_400 { return "Modified ${age / 3600}h ago" }
+    let days = age / 86_400
+    if days < 45 { return "Modified ${days}d ago" }
+    if days < 700 { return "Modified ${(days + 15) / 30}mo ago" }
+    "Modified ${days / 365}y ago"
+}

@@ -61,6 +61,7 @@ priv struct Entry {
     clones: u32 = 0
     bytes: u64 = 0
     modified: u32 = 0
+    mtime: u64 = 0
     nanos: u32 = 0
 }
 
@@ -87,7 +88,9 @@ priv fn entry_at(raw: [u8], at: u64) -> Entry {
     if (common & 0x2) != 0 { e.device = std.bytes.load_u32_le(raw, q).to_u64(); q += 4 }
     if (common & 0x8) != 0 { let kind = std.bytes.load_u32_le(raw, q); e.regular = kind == 1; e.dir = kind == 2; q += 4 }
     if (common & 0x400) != 0 {
-        e.modified = seconds(std.bytes.load_u64_le(raw, q).to_i64())
+        let raw_sec = std.bytes.load_u64_le(raw, q).to_i64()
+        e.modified = seconds(raw_sec)
+        e.mtime = seconds_u64(raw_sec)
         e.nanos = std.bytes.load_u32_le(raw, q + 8)
         q += 16
     }
@@ -115,26 +118,33 @@ priv struct Work { id: u32, path: std.bytes.Bytes, identity: FolderId = FolderId
     files: u32
     /// Unix seconds of the newest file directly in the folder.
     newest: u32
+    /// Full 64-bit Unix seconds of the newest file directly in the folder.
+    max_mtime: u64 = 0
     marks: u16
     kids_at: u32
     kids_end: u32 = 0
     links_at: u32
     links_end: u32 = 0
+    loose_at: u32 = 0
+    loose_end: u32 = 0
     denied: bool = false
     skipped: bool = false
     cleanup: u8 = CLEANUP_NORMAL
 }
 
 /// A subfolder, or a file large enough for a node.
-@derive(Copy) priv struct Kid { id: u32, name_at: u32, name_len: u16, dir: bool, bytes: u64, newest: u32 }
+@derive(Copy) priv struct Kid { id: u32, name_at: u32, name_len: u16, dir: bool, bytes: u64, newest: u32, mtime: u64 = 0 }
+
+/// A small file directly inside a folder, kept with its timestamp for accurate recent-bytes totals.
+@derive(Copy) priv struct Loose { bytes: u64, mtime: u64 }
 
 /// A file with several names, or one of several clones that share their blocks. The space exists
 /// once, so only the first one found counts.
-@derive(Copy) priv struct Link { shared: u64, id: u32, bytes: u64 }
+@derive(Copy) priv struct Link { shared: u64, id: u32, bytes: u64, mtime: u64 = 0 }
 
-pub struct Batch { listed: Vec<Listed>, kids: Vec<Kid>, links: Vec<Link>, names: std.bytes.Bytes }
+pub struct Batch { listed: Vec<Listed>, kids: Vec<Kid>, links: Vec<Link>, loose_files: Vec<Loose> = [], names: std.bytes.Bytes }
 
-fn Batch.new() -> Batch { Batch { listed: [], kids: [], links: [], names: std.bytes.Bytes.new() } }
+fn Batch.new() -> Batch { Batch { listed: [], kids: [], links: [], loose_files: [], names: std.bytes.Bytes.new() } }
 
 pub struct Scan {
     priv todo: std.sync.Channel<Work>
@@ -292,7 +302,7 @@ priv fn Scan.send(s: Scan, mut out: Batch) {
 
 /// Lists one folder into `out` and puts its subfolders on `mine`.
 priv fn Scan.list(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder } {
-    let me = Listed { id: job.id, cleanup: job.cleanup, identity: job.identity, loose: 0, files: 0, newest: 0, marks: 0, kids_at: out.kids.len().to_u32(), links_at: out.links.len().to_u32() }
+    let me = Listed { id: job.id, cleanup: job.cleanup, identity: job.identity, loose: 0, files: 0, newest: 0, max_mtime: 0, marks: 0, kids_at: out.kids.len().to_u32(), links_at: out.links.len().to_u32(), loose_at: out.loose_files.len().to_u32() }
     if std.os.target_os() == 2 {
         s.list_windows(job, mut me, mut mine, mut out)
     } else {
@@ -300,6 +310,7 @@ priv fn Scan.list(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut mine: Vec<Wo
     }
     me.kids_end = out.kids.len().to_u32()
     me.links_end = out.links.len().to_u32()
+    me.loose_end = out.loose_files.len().to_u32()
     out.listed.push(me)
 }
 
@@ -364,21 +375,23 @@ priv fn linux_entry(dir: std.os.DirFd, dev: u64, buf: std.bytes.Bytes, raw: std.
         return Entry {
             end: 0, regular: kind == 0x8000, dir: kind == 0x4000
             mounted: st.dev() != dev || (st.attributes & MOUNT_ROOT) != 0
-            device: st.dev(), nanos: st.mtime_nsec, ino: st.ino, links: st.nlink, bytes: st.blocks * 512, modified: seconds(st.mtime_sec)
+            device: st.dev(), nanos: st.mtime_nsec, ino: st.ino, links: st.nlink, bytes: st.blocks * 512, modified: seconds(st.mtime_sec), mtime: seconds_u64(st.mtime_sec)
         }
     }
     let fallback = std.sys.zero_stat()
     dir.fstatat_in(buf, raw.name_off, raw.name_len, mut fallback, std.os.AT_SYMLINK_NOFOLLOW)?
     let kind = std.sys.stat_mode(fallback) & 0xF000
+    let mt = std.sys.stat_mtime(fallback)
     Entry {
         end: 0, regular: kind == 0x8000, dir: kind == 0x4000, mounted: std.sys.stat_dev(fallback) != dev
-        device: std.sys.stat_dev(fallback), nanos: std.sys.stat_mtime(fallback).nsec.to_u32()
+        device: std.sys.stat_dev(fallback), nanos: mt.nsec.to_u32()
         ino: std.sys.stat_ino(fallback), links: std.num.min(std.sys.stat_nlink(fallback), 0xFFFF_FFFF).to_u32()
-        bytes: std.num.max(std.sys.stat_blocks(fallback), 0).to_u64() * 512, modified: seconds(std.sys.stat_mtime(fallback).sec)
+        bytes: std.num.max(std.sys.stat_blocks(fallback), 0).to_u64() * 512, modified: seconds(mt.sec), mtime: seconds_u64(mt.sec)
     }
 }
 
 priv fn seconds(time: i64) -> u32 { std.num.clamp(time, 0, 0xFFFF_FFFF).to_u32() }
+priv fn seconds_u64(time: i64) -> u64 { if time <= 0 { 0 } else { time.to_u64() } }
 
 priv fn Scan.add_entry(s: Scan, job: Work, dir: std.os.DirFd, e: Entry, name: [u8], mut mine: Vec<Work>, mut out: Batch, mut me: Listed) needs { std.os.Libc } {
     let mark = if job.cleanup == CLEANUP_NORMAL { mark_of(name, e.regular) } else { 0 }
@@ -405,21 +418,29 @@ priv fn Scan.add_entry(s: Scan, job: Work, dir: std.os.DirFd, e: Entry, name: [u
     }
     me.files += 1
     me.newest = std.num.max(me.newest, e.modified)
+    me.max_mtime = std.num.max(me.max_mtime, e.mtime)
     let shared = e.links > 1 || e.clones > 1
     let id = job.id
     if e.bytes >= BIG_FILE {
         id = s.next_id.fetch_add(1, .Relaxed)
-        out.add_kid(id, name, false, if shared { 0 } else { e.bytes }, e.modified)
-    } else if !shared { me.loose += e.bytes }
+        out.add_kid_mtime(id, name, false, if shared { 0 } else { e.bytes }, e.modified, e.mtime)
+    } else if !shared {
+        me.loose += e.bytes
+        if e.bytes > 0 { out.loose_files.push(Loose { bytes: e.bytes, mtime: e.mtime }) }
+    }
     // On APFS, inodes and clone IDs come from the same counter of the volume. A file's first
     // clone ID is its inode, so the two never name different files.
-    if shared && e.bytes > 0 { out.links.push(Link { shared: if e.clones > 1 { e.clone_id } else { e.ino }, id, bytes: e.bytes }) }
+    if shared && e.bytes > 0 { out.links.push(Link { shared: if e.clones > 1 { e.clone_id } else { e.ino }, id, bytes: e.bytes, mtime: e.mtime }) }
 }
 
 fn Batch.add_kid(mut b: Batch, id: u32, name: [u8], dir: bool, bytes: u64, newest: u32) {
+    b.add_kid_mtime(id, name, dir, bytes, newest, newest.to_u64())
+}
+
+fn Batch.add_kid_mtime(mut b: Batch, id: u32, name: [u8], dir: bool, bytes: u64, newest: u32, mtime: u64) {
     let name_at = b.names.len().to_u32()
     b.names.push_bytes(name)
-    b.kids.push(Kid { id, name_at, name_len: name.len.to_u16(), dir, bytes, newest })
+    b.kids.push(Kid { id, name_at, name_len: name.len.to_u16(), dir, bytes, newest, mtime })
 }
 
 // A marker may become a FIFO between enumeration and open.

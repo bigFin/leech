@@ -30,7 +30,7 @@ pub struct Flow {
 
 /// Only files with individual nodes can be traced. Skip entire subtrees
 /// once they cannot beat the fifth largest file. Never visit a trashed tree.
-priv fn largest_files(d: Disk, root: u32, matches: bool, large: bool) -> Vec<u32> {
+priv fn largest_files(d: Disk, root: u32, matches: bool, large: bool, recent_only: bool) -> Vec<u32> {
     let best: Vec<u32> = []
     let min_bytes: u64 = if large { 1_000_000_000 } else { BIG_FILE }
     let pending: Vec<u32> = []
@@ -40,11 +40,11 @@ priv fn largest_files(d: Disk, root: u32, matches: bool, large: bool) -> Vec<u32
     while !pending.is_empty() {
         let n = pending.pop() ?? NONE
         let bytes = d.bytes(n)
-        if bytes < min_bytes || best.len() == 5 && bytes <= d.bytes(best[4]) { continue }
+        if bytes < min_bytes || recent_only && d.recent_bytes(n) == 0 || best.len() == 5 && bytes <= d.bytes(best[4]) { continue }
         if d.is_dir(n) {
             let child = d.nodes[n.to_u64()].first
             while child != NONE {
-                if d.bytes(child) >= min_bytes { pending.push(child) }
+                if d.bytes(child) >= min_bytes && (!recent_only || d.recent_bytes(child) > 0) { pending.push(child) }
                 child = d.nodes[child.to_u64()].next
             }
         } else {
@@ -60,9 +60,10 @@ fn App.restack(mut a: App) {
     a.flow.layers.clear()
     if !a.flow.open && a.flow.spread == 0.0 { return }
     let node = a.focus
+    let recent_only = a.recent_only_active()
     for _ in 0..3u64 {
         let tiles: Vec<Cell> = []
-        fill(a.disk, node, a.map_rect(), 0, NONE, a.matches_only, true, mut tiles)
+        fill(a.disk, node, a.map_rect(), 0, NONE, a.matches_only, true, recent_only, mut tiles)
         if tiles.is_empty() { break }
         if a.flow.overview {
             a.flow.layers.push(Layer { root: node, tiles: move tiles, branch: NONE, anchor: ui.Rect.zero() })
@@ -85,7 +86,7 @@ fn App.restack(mut a: App) {
 fn App.refresh_flow(mut a: App) {
     if !a.flow.open && a.flow.spread <= 0.0 { return }
     if !a.reading {
-        a.flow.files = largest_files(a.disk, a.focus, a.matches_only, a.flow.large)
+        a.flow.files = largest_files(a.disk, a.focus, a.matches_only, a.flow.large, a.recent_only_active())
         if !a.flow.overview && !a.flow.files.contains(a.flow.pinned) { a.flow.pinned = a.flow.files.get(0) ?? NONE }
     }
     a.restack()

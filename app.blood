@@ -20,6 +20,7 @@ pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, prob
 @derive(Eq) pub enum Msg {
     ToggleFolder(u32), ClearBulk, ReviewBulk, MoveBulk, FileLocation, ReviewList, ThreeD(bool), Replay, Pause, Detail, Large, Trace(u32), Release { x: f32, y: f32 },
     Trees(bool), CheckTree(bool), Search(str), Size(u64), StirCategory { kind: Kind, x: f32 }, Category(Kind), ResetFilters, Layout(bool), Sort, Page(bool), Locate,
+    Recent(RecentWindow), CycleRecent, MarkNow, RecentOnly(bool),
     Hover { x: f32, y: f32 }, Leave, Press { x: f32, y: f32 }, Go(u32), Up, Age(u64), Pick(u32), Drain, Reveal, OpenFolder, CopyPath, Rescan,
     Browse, Home, Volumes, MountAt(u64), DismissNavigation, ShowNix, RefreshNix, CloseNix, Scenario(ScenarioAction) }
 
@@ -59,8 +60,11 @@ pub struct App {
     /// The folder on the map, its cells, and the cells of the folder the map is coming from.
     focus: u32 = 0
     filters: Filters = Filters {}
+    recent: RecentFilter = RecentFilter {}
+    now: u64 = 0
     matches_only: bool = false
     results: Vec<u32> = []
+    recent_nodes: Vec<u32> = []
     oldest: bool = false
     reviews: std.Map<u32, Review> = std.Map.new()
     checking: Option<u32> = .None
@@ -116,7 +120,7 @@ pub fn App.resize(mut a: App, w: f32, h: f32) {
 /// Rebuilds the cells. A cell that was there before keeps its liquid and glides to its new place.
 fn App.lay_out(mut a: App, changed: bool) {
     let (w, h) = a.map_size()
-    let next = cells(a.disk, a.focus, w, h, a.matches_only)
+    let next = cells(a.disk, a.focus, w, h, MapMode { matches_only: a.matches_only, recent_only: a.recent_only_active() })
     let before: std.Map<u32, u32> = std.Map.new()
     for i in 0..a.cells.len() { if a.cells[i].node != REST { before.insert(a.cells[i].top, i.to_u32()) } }
     for i in 0..next.len() {
@@ -142,12 +146,39 @@ fn App.lay_out(mut a: App, changed: bool) {
     a.aim()
 }
 
-/// Points every cell's liquid at the share of the cell that is bloat.
+/// Points every cell's liquid at the share of the cell that is bloat, or recent changes when recent mode is active.
 fn App.aim(mut a: App) {
+    let recent_on = a.recent_active()
+    let recent_only = a.recent_only_active()
     for c in mut a.cells {
-        if c.node == REST { continue }
-        let bytes = if a.matches_only { c.bytes } else { a.disk.bytes(c.node) }
-        c.goal = if bytes == 0 { 0.0 } else { (a.disk.bloat(c.node).to_f64() / bytes.to_f64()).to_f32() }
+        if c.node == REST {
+            if recent_on { c.goal = c.recent } else { c.recent = 0.0 }
+            continue
+        }
+        if recent_on {
+            let bytes = if recent_only || a.matches_only { c.bytes } else { a.disk.bytes(c.node) }
+            let rec = a.disk.recent_bytes(c.node)
+            c.recent = if bytes == 0 || rec == 0 { 0.0 } else { std.num.clamp((rec.to_f64() / bytes.to_f64()).to_f32(), 0.05, 1.0) }
+            c.goal = c.recent
+        } else {
+            c.recent = 0.0
+            let bytes = if a.matches_only { c.bytes } else { a.disk.bytes(c.node) }
+            c.goal = if bytes == 0 { 0.0 } else { (a.disk.bloat(c.node).to_f64() / bytes.to_f64()).to_f32() }
+        }
+    }
+}
+
+pub fn App.now_unix(a: App) -> u64 { if a.now > 0 { a.now } else { a.disk.now.to_u64() } }
+pub fn App.recent_active(a: App) -> bool { a.recent.active() }
+pub fn App.recent_only_active(a: App) -> bool { a.recent.only() }
+pub fn App.recent_cutoff(a: App) -> u64 { a.recent.cutoff(a.now_unix()) }
+pub fn App.recent_found(a: App) -> u64 { if a.recent_active() { a.disk.recent_bytes(a.focus) } else { 0 } }
+
+fn App.effective_filters(a: App) -> Filters {
+    Filters {
+        age: a.filters.age, size: a.filters.size, categories: a.filters.categories
+        query: a.filters.query.clone(), trees: a.filters.trees
+        recent_cutoff: a.recent_cutoff(), recent_only: a.recent_only_active()
     }
 }
 
@@ -167,7 +198,8 @@ pub fn App.grew(mut a: App, reading: bool) {
     a.busy = false
     a.stale = 0.0
     a.disk.finish()
-    if a.focus != 0 || a.filters.active() { a.refilter() } else { a.collect_results() }
+    if a.recent_active() { a.disk.compute_recent(a.recent_cutoff()) }
+    if a.focus != 0 || a.filters.active() || a.recent_active() { a.refilter() } else { a.collect_results() }
     a.lay_out(true)
 }
 
@@ -190,6 +222,8 @@ pub fn App.take(mut a: App, move done: Done) {
                     a.space = space
                     a.whole = whole
                     a.bulk = Bulk {}
+                    a.recent = RecentFilter {}
+                    a.now = now.to_u64()
                     a.review = false
                     a.shown = 0.0
                     a.drained = 0
@@ -227,9 +261,56 @@ fn App.after_trash(mut a: App, bytes: u64) {
 fn App.refilter(mut a: App) {
     a.bulk = Bulk {}
     a.armed = false
-    a.disk.measure(a.filters, a.focus)
+    a.disk.measure(a.effective_filters(), a.focus)
     a.collect_results()
+    a.collect_recent_nodes()
     a.aim()
+}
+
+fn App.collect_recent_nodes(mut a: App) {
+    a.recent_nodes.clear()
+    if !a.recent_active() { return }
+    let terms = std.text.lower(a.filters.query.trim()).split(" ")
+    let d: view Disk = a.disk
+    let n = d.nodes.len()
+    for i in 1..n {
+        let id = i.to_u32()
+        let node = d.nodes[i]
+        if node.role == UNSEEN || node.removed || node.recent == 0 || node.bytes == 0 { continue }
+        if !d.under(id, a.focus) { continue }
+        let include = if !node.dir || d.item_at(id).is_some() { true } else if id == a.focus { false } else {
+            let child_recent: u64 = 0
+            let c = node.first
+            while c != NONE { child_recent += d.nodes[c.to_u64()].recent; c = d.nodes[c.to_u64()].next }
+            node.recent > child_recent
+        }
+        if !include { continue }
+        if a.filters.query != "" {
+            let path = std.text.lower(d.below(id))
+            let ok = for term in terms { if term != "" && !path.contains(term) { break false } } else { true }
+            if !ok { continue }
+        }
+        a.recent_nodes.push(id)
+    }
+    if a.recent_nodes.is_empty() && a.focus != 0 && d.recent_bytes(a.focus) > 0 {
+        a.recent_nodes.push(a.focus)
+    }
+    let nodes: view Vec<Node> = a.disk.nodes
+    if a.oldest {
+        a.recent_nodes.sort_by { (x: u32, y: u32) -> Ordering =>
+            let by_time = nodes[y.to_u64()].max_mtime.cmp(nodes[x.to_u64()].max_mtime)
+            if by_time != .Equal { return by_time }
+            let by_size = nodes[y.to_u64()].recent.cmp(nodes[x.to_u64()].recent)
+            if by_size == .Equal { x.cmp(y) } else { by_size }
+        }
+    } else {
+        a.recent_nodes.sort_by { (x: u32, y: u32) -> Ordering =>
+            let by_size = nodes[y.to_u64()].recent.cmp(nodes[x.to_u64()].recent)
+            if by_size != .Equal { return by_size }
+            let by_time = nodes[y.to_u64()].max_mtime.cmp(nodes[x.to_u64()].max_mtime)
+            if by_time == .Equal { x.cmp(y) } else { by_time }
+        }
+    }
 }
 
 fn App.collect_results(mut a: App) {
@@ -291,6 +372,19 @@ fn App.target(a: App, x: f32, y: f32) -> Option<u64> {
     let k = i
     while a.cells[k].depth > 0 { k -= 1 }
     .Some(k)
+}
+
+fn App.recent_changed(mut a: App) {
+    a.armed = false
+    a.picked = .None
+    a.hover = .None
+    a.note = ""
+    a.mouse = .None
+    a.past.clear()
+    a.zoom = 1.0
+    a.disk.compute_recent(a.recent_cutoff())
+    a.refilter()
+    a.lay_out(true)
 }
 
 fn App.filter_changed(mut a: App) {
@@ -416,10 +510,38 @@ pub fn App.act(mut a: App, msg: Msg) {
             a.matches_only = on
             a.filter_changed()
         }
-        .Sort => { a.oldest = !a.oldest; a.collect_results() }
+        .Sort => { a.oldest = !a.oldest; a.collect_results(); a.collect_recent_nodes() }
         .Page(next) => {
-            if next && (a.page + 1) * a.page_size() < a.results.len() { a.page += 1 }
+            let total = if a.recent_only_active() && !a.filters.trees { a.recent_nodes.len() } else { a.results.len() }
+            if next && (a.page + 1) * a.page_size() < total { a.page += 1 }
             if !next && a.page > 0 { a.page -= 1 }
+        }
+        .Recent(w) => {
+            if a.reading { return }
+            a.recent.window = w
+            if w is .Off { a.recent.recent_only = false }
+            if w is .SinceCheckpoint(ts) { a.recent.checkpoint = ts }
+            a.recent_changed()
+        }
+        .CycleRecent => {
+            if a.reading { return }
+            let next = a.recent.window.next()
+            a.recent.window = next
+            if next is .Off { a.recent.recent_only = false }
+            a.recent_changed()
+        }
+        .MarkNow => {
+            if a.reading { return }
+            let ts = a.now_unix()
+            a.recent.checkpoint = ts
+            a.recent.window = .SinceCheckpoint(ts)
+            a.recent_changed()
+        }
+        .RecentOnly(on) => {
+            if a.reading { return }
+            if on && !a.recent.window.active() { a.recent.window = .Hours24 }
+            a.recent.recent_only = on
+            a.recent_changed()
         }
         .Hover { x, y } => {
             if a.flow.spread > 0.0 {
@@ -483,6 +605,8 @@ pub fn App.act(mut a: App, msg: Msg) {
         .ResetFilters => {
             if a.reading { return }
             a.filters = Filters {}
+            a.recent = RecentFilter {}
+            a.disk.compute_recent(0)
             a.matches_only = false
             a.filter_changed()
         }
@@ -511,7 +635,7 @@ pub fn App.act(mut a: App, msg: Msg) {
             a.filter_changed()
         }
         .Pick(node) => {
-            if a.reading || a.disk.bloat(node) == 0 { return }
+            if a.reading || a.disk.bytes(node) == 0 || (a.disk.bloat(node) == 0 && !(a.recent_active() && a.disk.recent_bytes(node) > 0)) { return }
             a.armed = false
             // Keep the map and result page in place when inspecting a row.
             a.picked = .Some(node)
@@ -589,6 +713,7 @@ fn App.start_scan(mut a: App, root: str, now: u32) {
     a.mouse = .None
     a.reviews = std.Map.new()
     a.results.clear()
+    a.recent_nodes.clear()
     a.page = 0
     a.matches_only = false
     a.zoom = 1.0

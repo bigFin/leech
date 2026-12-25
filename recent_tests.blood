@@ -1,0 +1,332 @@
+namespace leech
+
+priv fn find_node_by_name(d: Disk, name: str) -> Option<u32> {
+    for i in 1..d.nodes.len() {
+        let id = i.to_u32()
+        if d.name(id) == name { return .Some(id) }
+    }
+    .None
+}
+
+test "recent presets, cutoffs, Windows FILETIME conversion, and modified age text" {
+    let now: u64 = 1_800_000_000
+    assert !RecentWindow.Off.active() && RecentWindow.Off.cutoff(now) == 0
+    assert RecentWindow.Hour1.cutoff(now) == now - 3600
+    assert RecentWindow.Hours24.cutoff(now) == now - 86_400
+    assert RecentWindow.Days7.cutoff(now) == now - 7 * 86_400
+    assert RecentWindow.Days30.cutoff(now) == now - 30 * 86_400
+    assert RecentWindow.SinceCheckpoint(1_799_999_000).cutoff(now) == 1_799_999_000
+    // Active cutoffs never drop to 0 so unknown mtime (0) never falsely matches.
+    assert RecentWindow.Hour1.cutoff(100) == 1
+    assert RecentWindow.SinceCheckpoint(0).cutoff(now) == 1
+
+    assert RecentWindow.Off.next() == .Hour1
+    assert RecentWindow.Hour1.next() == .Hours24
+    assert RecentWindow.Hours24.next() == .Days7
+    assert RecentWindow.Days7.next() == .Days30
+    assert RecentWindow.Days30.next() == .Off
+    assert RecentWindow.SinceCheckpoint(now).next() == .Off
+
+    assert recent_summary(RecentFilter {}, 1_400_000_000) == ""
+    assert recent_summary(RecentFilter { window: .Hours24 }, 1_400_000_000) == "24h · 1.4 GB new"
+    assert recent_summary(RecentFilter { window: .SinceCheckpoint(now) }, 5_000_000) == "Since mark · 5 MB new"
+
+    assert modified_age_text(0, now) == ""
+    assert modified_age_text(now - 10, now) == "Modified just now"
+    assert modified_age_text(now + 30, now) == "Modified just now"
+    assert modified_age_text(now - 12 * 60, now) == "Modified 12m ago"
+    assert modified_age_text(now - 3 * 3600, now) == "Modified 3h ago"
+    assert modified_age_text(now - 2 * 86_400, now) == "Modified 2d ago"
+    assert modified_age_text(now - 90 * 86_400, now) == "Modified 3mo ago"
+    assert modified_age_text(now - 800 * 86_400, now) == "Modified 2y ago"
+
+    // Windows FILETIME: 100ns ticks since 1601-01-01 -> Unix seconds (including > u32::MAX).
+    assert win_time_u64(0, 0) == 0
+    assert win_time_u64(0x019D_B1DE, 0xD53E_8000) == 0
+    assert win_time_u64(0x019D_B1DE, 0xD5D7_1680) == 1
+    // 2110-01-01 (~4_417_977_600s > u32::MAX): (4_417_977_600 + 11_644_473_600) * 10_000_000
+    let future_ticks: u64 = (4_417_977_600u64 + 11_644_473_600u64) * 10_000_000u64
+    assert win_time_u64((future_ticks >> 32).to_u32(), (future_ticks & 0xFFFF_FFFF).to_u32()) == 4_417_977_600
+}
+
+test "real scan captures mtime, rolls up max_mtime across bloat, and computes exact recent_bytes" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-recent")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+
+        // Old regular big file (2023)
+        put("$root/archive/old_big.bin")?
+        assert run_tool("touch", ["-t", "202301150000", "$root/archive/old_big.bin"]) == ""
+
+        // Old bloat folder (2023)
+        std.sys.Fs.make_dir_all("$root/old_app/node_modules/pkg")?
+        std.sys.Fs.write("$root/old_app/package.json", [123, 125])?
+        put("$root/old_app/node_modules/pkg/old_dep.js")?
+        assert run_tool("touch", ["-t", "202302010000", "$root/old_app/package.json", "$root/old_app/node_modules/pkg/old_dep.js"]) == ""
+
+        // New regular big file + small loose file (now)
+        put("$root/agent_out/fresh_model.bin")?
+        std.sys.Fs.write("$root/agent_out/small_log.txt", Vec.filled<u8>(8192, 65))?
+
+        // New bloat folder (now) — verifies max_mtime rolls up through BLOAT too
+        std.sys.Fs.make_dir_all("$root/new_app/node_modules/pkg")?
+        std.sys.Fs.write("$root/new_app/package.json", [123, 125])?
+        put("$root/new_app/node_modules/pkg/fresh_dep.js")?
+
+        let d = read_disk(root)
+        let now = seconds_now_u64()
+        let cutoff_1h = RecentWindow.Hour1.cutoff(now)
+
+        let .Some(archive_dir) = find_node_by_name(d, "archive") else { assert false; return }
+        let .Some(old_big) = find_node_by_name(d, "old_big.bin") else { assert false; return }
+        let .Some(agent_dir) = find_node_by_name(d, "agent_out") else { assert false; return }
+        let .Some(fresh_model) = find_node_by_name(d, "fresh_model.bin") else { assert false; return }
+        let .Some(new_app) = find_node_by_name(d, "new_app") else { assert false; return }
+        let .Some(old_app) = find_node_by_name(d, "old_app") else { assert false; return }
+
+        // Individual mtimes captured with zero extra syscalls
+        assert d.mtime(old_big) > 0 && d.mtime(old_big) < cutoff_1h
+        assert d.mtime(fresh_model) >= cutoff_1h
+        // Directory max_mtime rolled up in Disk.finish()
+        assert d.max_mtime(archive_dir) == d.mtime(old_big)
+        assert d.max_mtime(agent_dir) >= cutoff_1h
+        assert d.max_mtime(new_app) >= cutoff_1h
+        assert d.max_mtime(old_app) < cutoff_1h
+        assert d.max_mtime(0) >= cutoff_1h
+
+        // Default Off: recent_bytes is 0 everywhere
+        assert d.recent_bytes(0) == 0 && d.recent_bytes(agent_dir) == 0
+
+        // Compute recent bytes for last 1h
+        d.compute_recent(cutoff_1h)
+        assert d.recent_bytes(old_big) == 0 && d.recent_bytes(archive_dir) == 0 && d.recent_bytes(old_app) == 0
+        assert d.recent_bytes(fresh_model) == d.bytes(fresh_model)
+        // agent_dir has fresh_model (big) + small_log.txt (loose small file)
+        assert d.recent_bytes(agent_dir) > d.bytes(fresh_model)
+        assert d.recent_bytes(agent_dir) == d.bytes(agent_dir)
+        // new_app has recent bloat + package.json
+        assert d.recent_bytes(new_app) == d.bytes(new_app)
+        // Root rollup equals sum of recent subtrees
+        assert d.recent_bytes(0) == d.recent_bytes(agent_dir) + d.recent_bytes(new_app)
+        assert d.recent_bytes(0) < d.bytes(0)
+
+        // Removing a recent bloat folder updates recent_bytes on ancestors and survives recompute
+        let new_nm = d.nodes[new_app.to_u64()].first
+        while new_nm != NONE && d.name(new_nm) != "node_modules" { new_nm = d.nodes[new_nm.to_u64()].next }
+        assert new_nm != NONE
+        let nm_recent = d.recent_bytes(new_nm)
+        let root_before = d.recent_bytes(0)
+        d.remove(new_nm)
+        assert d.recent_bytes(0) == root_before - nm_recent
+        d.compute_recent(cutoff_1h)
+        assert d.recent_bytes(0) == root_before - nm_recent
+
+        // Turning Off clears all recent_bytes
+        d.compute_recent(0)
+        assert d.recent_bytes(0) == 0 && d.recent_bytes(agent_dir) == 0
+    }
+}
+
+priv fn recent_fixture() -> App {
+    let now: u64 = 1_800_000_000
+    let d = Disk.new("/work", now.to_u32())
+    // Root 0 -> dirs: 1 (old_proj), 2 (recent_proj), 3 (agent_logs)
+    let b0 = Batch.new()
+    b0.add_kid(1, std.bytes.of_str("old_proj").view_of(), true, 0, 0)
+    b0.add_kid(2, std.bytes.of_str("recent_proj").view_of(), true, 0, 0)
+    b0.add_kid(3, std.bytes.of_str("agent_logs").view_of(), true, 0, 0)
+    b0.listed.push(Listed { id: 0, loose: 0, files: 0, newest: 0, marks: 0, kids_at: 0, kids_end: 3, links_at: 0 })
+    d.merge(move b0)
+
+    // 1: old_proj -> 4 (node_modules, bloat, 60 days old)
+    let b1 = Batch.new()
+    b1.add_kid(4, std.bytes.of_str("node_modules").view_of(), true, 0, 0)
+    b1.listed.push(Listed { id: 1, loose: 0, files: 1, newest: (now - 60 * 86_400).to_u32(), max_mtime: now - 60 * 86_400, marks: PACKAGE, kids_at: 0, kids_end: 1, links_at: 0 })
+    d.merge(move b1)
+
+    let b4 = Batch.new()
+    b4.add_kid_mtime(5, std.bytes.of_str("bundle.js").view_of(), false, 40_000_000, (now - 60 * 86_400).to_u32(), now - 60 * 86_400)
+    b4.listed.push(Listed { id: 4, loose: 0, files: 1, newest: (now - 60 * 86_400).to_u32(), max_mtime: now - 60 * 86_400, marks: 0, kids_at: 0, kids_end: 1, links_at: 0 })
+    d.merge(move b4)
+
+    // 2: recent_proj -> 6 (target, bloat, 3 days old)
+    let b2 = Batch.new()
+    b2.add_kid(6, std.bytes.of_str("target").view_of(), true, 0, 0)
+    b2.listed.push(Listed { id: 2, loose: 0, files: 1, newest: (now - 3 * 86_400).to_u32(), max_mtime: now - 3 * 86_400, marks: CARGO, kids_at: 0, kids_end: 1, links_at: 0 })
+    d.merge(move b2)
+
+    let b6 = Batch.new()
+    b6.add_kid_mtime(7, std.bytes.of_str("app.rlib").view_of(), false, 20_000_000, (now - 3 * 86_400).to_u32(), now - 3 * 86_400)
+    b6.listed.push(Listed { id: 6, loose: 0, files: 1, newest: (now - 3 * 86_400).to_u32(), max_mtime: now - 3 * 86_400, marks: 0, kids_at: 0, kids_end: 1, links_at: 0 })
+    d.merge(move b6)
+
+    // 3: agent_logs -> 8 (run.bin, non-bloat file, 20 minutes old) + 9 (yesterday.bin, 12 hours old)
+    let b3 = Batch.new()
+    b3.add_kid_mtime(8, std.bytes.of_str("run.bin").view_of(), false, 10_000_000, (now - 1200).to_u32(), now - 1200)
+    b3.add_kid_mtime(9, std.bytes.of_str("yesterday.bin").view_of(), false, 15_000_000, (now - 12 * 3600).to_u32(), now - 12 * 3600)
+    b3.listed.push(Listed { id: 3, loose: 0, files: 2, newest: (now - 1200).to_u32(), max_mtime: now - 1200, marks: 0, kids_at: 0, kids_end: 2, links_at: 0 })
+    d.merge(move b3)
+
+    let a = App { place: "/work", disk: move d, now }
+    a.resize(1440.0, 900.0)
+    a.grew(false)
+    move a
+}
+
+test "recent highlight mode, presets, recent-only filtering, and zero change when Off" {
+    let a = recent_fixture()
+    // Default Off: zero change
+    assert !a.recent_active() && !a.recent_only_active()
+    assert a.recent_found() == 0 && a.results.len() == 2
+    assert a.disk.bytes(0) == 85_000_000 && a.found() == 60_000_000
+    for c in a.cells {
+        assert c.recent == 0.0
+        let mark = vessel_mark(c, c.rect, 1.0, false, false, 0.0, false)
+        assert mark.border_color.b >= 0.0
+    }
+
+    // 1h preset: only run.bin (10 MB) is recent; full treemap stays visible in highlight mode
+    a.act(.Recent(.Hour1))
+    assert a.recent_active() && !a.recent_only_active()
+    assert a.recent_found() == 10_000_000
+    assert a.results.len() == 2 // Highlight mode keeps bloat list intact
+    let saw_recent_cell = false
+    let saw_old_cell = false
+    for c in a.cells {
+        if c.node == 8 {
+            saw_recent_cell = true
+            assert c.recent == 1.0 && c.goal == 1.0
+            let mark = vessel_mark(c, c.rect, 1.0, false, false, 0.0, true)
+            assert mark.border_color.b < -0.5 && mark.border_color.b > -1024.5
+            let halo = halo_mark(c.rect, 0.5, false, true)
+            assert halo.fill.b == 1.0
+        }
+        if c.node == 4 {
+            saw_old_cell = true
+            assert c.recent == 0.0 && c.goal == 0.0
+            let mark = vessel_mark(c, c.rect, 1.0, false, false, 0.0, true)
+            assert mark.border_color.b <= -1024.5
+        }
+    }
+    assert saw_recent_cell && saw_old_cell
+
+    // 24h preset: run.bin (10 MB) + yesterday.bin (15 MB) = 25 MB
+    a.act(.Recent(.Hours24))
+    assert a.recent_found() == 25_000_000
+
+    // 7d preset: adds recent_proj/target (20 MB) -> 45 MB
+    a.act(.Recent(.Days7))
+    assert a.recent_found() == 45_000_000
+
+    // 30d preset: still 45 MB (old_proj is 60 days old)
+    a.act(.Recent(.Days30))
+    assert a.recent_found() == 45_000_000
+
+    // Recent-only toggle: narrows bloat results, recent_nodes, and treemap cells to recent items only
+    a.act(.RecentOnly(true))
+    assert a.recent_only_active()
+    assert a.results.len() == 1 && a.disk.items[a.results[0].to_u64()].node == 6
+    assert a.recent_nodes.contains(6) && a.recent_nodes.contains(8) && a.recent_nodes.contains(9)
+    assert !a.recent_nodes.contains(4) && !a.recent_nodes.contains(5)
+    for c in a.cells {
+        assert c.node != 1 && c.node != 4 && c.node != 5
+        assert c.recent > 0.0
+    }
+
+    // Can pick a recent non-bloat file and queue Reveal
+    a.act(.Pick(8))
+    assert a.picked == Option.Some(8u32)
+    a.act(.Reveal)
+    assert a.jobs.len() == 1 && a.jobs[0] is .Reveal { path } && path == "/work/agent_logs/run.bin"
+
+    // 3D flow respects recent_only
+    a.flow.enabled = true
+    a.act(.ThreeD(true))
+    assert a.flow.files.contains(7) && a.flow.files.contains(8) && !a.flow.files.contains(5)
+
+    // ResetFilters turns recent mode Off and restores full treemap & results
+    a.act(.ResetFilters)
+    assert !a.recent_active() && !a.recent_only_active() && a.recent_found() == 0
+    assert a.results.len() == 2
+    for c in a.cells { assert c.recent == 0.0 }
+}
+
+test "Mark now checkpoint survives rescan and highlights only files written after checkpoint" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-ckpt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+
+        put("$root/existing/old.bin")?
+        assert run_tool("touch", ["-t", "202406010000", "$root/existing/old.bin"]) == ""
+
+        let d0 = read_disk(root)
+        let ckpt: u64 = 1_750_000_000
+        let a = App { place: root.clone(), disk: move d0, now: ckpt }
+        a.resize(1440.0, 900.0)
+        a.grew(false)
+
+        // User clicks "Mark now"
+        a.act(.MarkNow)
+        assert a.recent.window == .SinceCheckpoint(ckpt)
+        assert a.recent.checkpoint == ckpt
+        assert a.recent_found() == 0
+
+        // Agent creates a new file after the checkpoint
+        put("$root/agent/created.bin")?
+
+        // User clicks Rescan — checkpoint must be preserved across scan!
+        a.act(.Rescan)
+        assert a.recent.window == .SinceCheckpoint(ckpt)
+        assert a.jobs.len() == 1 && a.jobs[0] is .Scan
+
+        // Simulate the rescan completing
+        let scan = Scan.new()
+        defer (move scan).close()
+        scope {
+            let reader = fork { scan.run(root) }
+            while scan.next() is .Some(b) { a.disk.merge(move b) }
+            reader.join_ok()
+        }
+        a.grew(false)
+
+        let .Some(old_node) = find_node_by_name(a.disk, "old.bin") else { assert false; return }
+        let .Some(new_node) = find_node_by_name(a.disk, "created.bin") else { assert false; return }
+        assert a.recent.window == .SinceCheckpoint(ckpt)
+        assert a.disk.recent_bytes(old_node) == 0
+        assert a.disk.recent_bytes(new_node) == a.disk.bytes(new_node)
+        assert a.recent_found() == a.disk.bytes(new_node)
+    }
+}
+
+test "recent controls and inspector render cleanly at wide and compact sizes" {
+    let a = recent_fixture()
+    let sh = ui.Window.headless(.Dark)
+    for size in [(1440.0f32, 900.0f32), (900.0f32, 640.0f32)] {
+        a.resize(size.0, size.1)
+        let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+        a.act(.Recent(.Off))
+        let k0 = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        assert !(k0 is .Idle) && !a.recent_active()
+        a.act(.Recent(.Hours24))
+        scene.invalidate()
+        let k1 = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        assert !(k1 is .Idle) && a.recent_active() && a.recent_found() == 25_000_000
+        a.act(.RecentOnly(true))
+        scene.invalidate()
+        let k2 = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        assert !(k2 is .Idle) && a.recent_only_active() && a.recent_nodes.len() == 2
+        a.act(.Pick(8))
+        scene.invalidate()
+        let k3 = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        assert !(k3 is .Idle) && a.picked == Option.Some(8u32)
+        assert modified_age_text(a.disk.mtime(8), a.now_unix()) == "Modified 20m ago"
+        a.act(.MarkNow)
+        scene.invalidate()
+        let k4 = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        assert !(k4 is .Idle) && a.recent.window == .SinceCheckpoint(a.now_unix())
+        a.act(.ResetFilters)
+        assert !a.recent_active() && !a.recent_only_active()
+    }
+}

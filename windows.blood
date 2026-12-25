@@ -12,9 +12,13 @@ priv fn win_wide(path: str) -> Vec<u16> {
     move units
 }
 
-priv fn win_time(high: u32, low: u32) -> u32 {
+priv fn win_time_u64(high: u32, low: u32) -> u64 {
     let ticks = (high.to_u64() << 32) | low.to_u64()
-    std.num.min((ticks / 10_000_000).saturating_sub(11_644_473_600), 0xFFFF_FFFF).to_u32()
+    (ticks / 10_000_000).saturating_sub(11_644_473_600)
+}
+
+priv fn win_time(high: u32, low: u32) -> u32 {
+    std.num.min(win_time_u64(high, low), 0xFFFF_FFFF).to_u32()
 }
 
 /// Skip reparse points, offline items and cloud placeholders that require a recall.
@@ -83,11 +87,16 @@ fn Scan.list_windows(s: Scan, job: Work, mut me: Listed, mut mine: Vec<Work>, mu
                         } catch { std.os.Errno { .. } => me.denied = true }
                     }
                     let size = (data.size_hi.to_u64() << 32) | data.size_lo.to_u64()
-                    let modified = win_time(data.write_hi, data.write_lo)
+                    let mtime = win_time_u64(data.write_hi, data.write_lo)
+                    let modified = std.num.min(mtime, 0xFFFF_FFFF).to_u32()
                     me.files += 1
                     me.newest = std.num.max(me.newest, modified)
-                    if size < BIG_FILE { me.loose += size } else {
-                        out.add_kid(s.next_id.fetch_add(1, .Relaxed), name, false, size, modified)
+                    me.max_mtime = std.num.max(me.max_mtime, mtime)
+                    if size < BIG_FILE {
+                        me.loose += size
+                        if size > 0 { out.loose_files.push(Loose { bytes: size, mtime }) }
+                    } else {
+                        out.add_kid_mtime(s.next_id.fetch_add(1, .Relaxed), name, false, size, modified, mtime)
                     }
                 }
             }
@@ -100,15 +109,29 @@ fn Scan.list_windows(s: Scan, job: Work, mut me: Listed, mut mine: Vec<Work>, mu
     }
 }
 
+@derive(Copy) struct CellStyle { hot: bool = false, recent_mode: bool = false }
+
 /// Direct3D has no Metal material slots. Draw the same spring and wave state with ordinary quads.
-fn windows_cell(mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32, hot: bool) {
-    let edge = if hot { 0xffc7ba } else if c.level > 0.0 { 0xb63b46 } else { 0x503b42 }
-    let _ = v.paint_rect(ui.PaintRect { at: r, radius: 4.0, fill: ink(if hot { 0x53303b } else { 0x281e24 }, alpha), border_w: 1.0, border_color: ink(edge, alpha) })
+fn windows_cell(mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32, style: CellStyle) {
+    let hot = style.hot
+    let recent_mode = style.recent_mode
+    let cyan = recent_mode && c.recent > 0.0
+    let dim_old = recent_mode && !cyan
+    let a = if dim_old { alpha * 0.50 } else { alpha }
+    let edge = if cyan { if hot { 0xbef8ff } else { 0x00c8e8 } }
+        else if dim_old { if hot { 0x8d767c } else { 0x2d2327 } }
+        else if hot { 0xffc7ba } else if c.level > 0.0 { 0xb63b46 } else { 0x503b42 }
+    let bg = if cyan { if hot { 0x16424d } else { 0x0f262e } }
+        else if dim_old { if hot { 0x332227 } else { 0x161114 } }
+        else if hot { 0x53303b } else { 0x281e24 }
+    let _ = v.paint_rect(ui.PaintRect { at: r, radius: 4.0, fill: ink(bg, a), border_w: 1.0, border_color: ink(edge, a) })
     if c.group || c.level <= 0.0 || r.w < 3.0 || r.h < 3.0 { return }
     let h = r.h - 2.0
     let amount = std.num.clamp(c.level * h - air(h), 1.0, h)
     let cols: u64 = if r.w > 44.0 && h > 32.0 && (c.stir > 0.0 || c.wave[0] != 0.0) { 40 } else { 1 }
     let width = (r.w - 2.0) / cols.to_f32()
+    let fill_rgb = if cyan { if hot { 0x14d8f2 } else { 0x089db8 } } else if hot { 0xd61731 } else { 0x9c1025 }
+    let top_rgb = if cyan { 0x7af4ff } else { 0xff6655 }
     for i in 0..cols {
         let x = r.x + 1.0 + width * i.to_f32()
         let depth = amount
@@ -118,9 +141,9 @@ fn windows_cell(mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32, hot: bool)
             depth = std.num.clamp(depth, 1.0, h)
         }
         let y = r.y + r.h - depth - 1.0
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, width, depth), fill: ink(if hot { 0xd61731 } else { 0x9c1025 }, alpha) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, width, depth), fill: ink(fill_rgb, a) })
         if depth > 4.0 {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, width, 2.0), fill: ink(0xff6655, alpha) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, width, 2.0), fill: ink(top_rgb, a) })
         }
     }
 }

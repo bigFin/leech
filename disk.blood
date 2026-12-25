@@ -8,6 +8,12 @@ namespace leech
     bytes: u64 = 0
     /// How much of `bytes` is bloat that matches the filter.
     bloat: u64 = 0
+    /// Unix seconds of this file's modification time, or the newest direct file in a folder. Zero when unknown.
+    mtime: u64 = 0
+    /// Newest `mtime` anywhere in this subtree (rolled up in `Disk.finish()`).
+    max_mtime: u64 = 0
+    /// Bytes of files in this subtree modified at or after the active recent cutoff.
+    recent: u64 = 0
     parent: u32 = 0
     first: u32 = NONE
     next: u32 = NONE
@@ -19,7 +25,11 @@ namespace leech
     dir: bool = false
     incomplete: bool = false
     contains_managed: bool = false
+    removed: bool = false
 }
+
+/// A small file directly inside a folder, kept for exact recent-bytes rollup across any cutoff.
+@derive(Copy) pub struct LooseFile { node: u32, bytes: u64, mtime: u64 }
 
 // What a node is to the bloat rules.
 priv const UNSEEN: u8 = 0
@@ -48,6 +58,7 @@ pub struct Disk {
     root: str
     nodes: Vec<Node>
     names: std.bytes.Bytes
+    loose_files: Vec<LooseFile> = []
     /// Largest first once the disk is complete.
     items: Vec<Item> = []
     trees: Vec<u32> = []
@@ -97,6 +108,9 @@ priv fn Disk.add_folder(mut d: Disk, b: Batch, l: Listed) -> bool {
     if (l.marks & BARE) == BARE { d.nodes[i].marks = l.marks | GIT }
     if (l.marks & LINKED) != 0 { d.trees.push(l.id) }
     d.nodes[i].newest = std.num.max(d.nodes[i].newest, l.newest)
+    let own_mtime = std.num.max(l.max_mtime, l.newest.to_u64())
+    d.nodes[i].mtime = std.num.max(d.nodes[i].mtime, own_mtime)
+    d.bubble_mtime(l.id, own_mtime)
     d.files += l.files.to_u64()
     if l.denied || l.skipped {
         // Parents have already arrived. Keep unrelated siblings eligible.
@@ -134,19 +148,54 @@ priv fn Disk.add_folder(mut d: Disk, b: Batch, l: Listed) -> bool {
         d.names.push_bytes(b.names.view_range(kid.name_at.to_u64(), kid.name_at.to_u64() + kid.name_len.to_u64()))
         let c = kid.id.to_u64()
         while d.nodes.len() <= c { d.nodes.push(Node {}) }
+        let kid_mtime = std.num.max(kid.mtime, kid.newest.to_u64())
         d.nodes[c] = Node {
-            bytes: kid.bytes, bloat: if inside { kid.bytes } else { 0 }, parent: l.id, next: d.nodes[i].first
-            name_at: at, name_len: kid.name_len, newest: kid.newest, dir: kid.dir, role: if inside { INSIDE } else { role }
+            bytes: kid.bytes, bloat: if inside { kid.bytes } else { 0 }, mtime: kid_mtime, max_mtime: kid_mtime
+            parent: l.id, next: d.nodes[i].first, name_at: at, name_len: kid.name_len, newest: kid.newest
+            dir: kid.dir, role: if inside { INSIDE } else { role }
         }
+        if kid_mtime > 0 { d.bubble_mtime(l.id, kid_mtime) }
+        if kid.dir && kid.bytes > 0 { d.loose_files.push(LooseFile { node: kid.id, bytes: kid.bytes, mtime: kid_mtime }) }
         d.nodes[i].first = kid.id
         sum += kid.bytes
+    }
+    if l.loose_end > l.loose_at {
+        for k in l.loose_at.to_u64()..l.loose_end.to_u64() {
+            let lf = b.loose_files[k]
+            d.loose_files.push(LooseFile { node: l.id, bytes: lf.bytes, mtime: lf.mtime })
+        }
+    } else if l.loose > 0 {
+        d.loose_files.push(LooseFile { node: l.id, bytes: l.loose, mtime: own_mtime })
     }
     d.add_bytes(l.id, sum)
     for k in l.links_at.to_u64()..l.links_end.to_u64() {
         let same_file = b.links[k]
-        if d.counted.insert(same_file.shared) { d.add_bytes(same_file.id, same_file.bytes) }
+        if d.counted.insert(same_file.shared) {
+            d.add_bytes(same_file.id, same_file.bytes)
+            let idx = same_file.id.to_u64()
+            if idx < d.nodes.len() {
+                if d.nodes[idx].dir {
+                    d.loose_files.push(LooseFile { node: same_file.id, bytes: same_file.bytes, mtime: same_file.mtime })
+                } else {
+                    d.nodes[idx].mtime = std.num.max(d.nodes[idx].mtime, same_file.mtime)
+                }
+                d.bubble_mtime(same_file.id, same_file.mtime)
+            }
+        }
     }
     true
+}
+
+priv fn Disk.bubble_mtime(mut d: Disk, node: u32, mtime: u64) {
+    if mtime == 0 { return }
+    let at = node.to_u64()
+    loop {
+        if mtime <= d.nodes[at].max_mtime { break }
+        d.nodes[at].max_mtime = mtime
+        if at == 0 { break }
+        at = d.nodes[at].parent.to_u64()
+        continue()
+    }
 }
 
 /// Decides what a folder is, now that the names in it are known.
@@ -199,8 +248,10 @@ pub fn Disk.finish(mut d: Disk) {
     for k in 1..n {
         let i = n - k
         let role = d.nodes[i].role
-        if role == BLOAT || role == UNSEEN { continue }
+        if role == UNSEEN { continue }
         let p = d.nodes[i].parent.to_u64()
+        d.nodes[p].max_mtime = std.num.max(d.nodes[p].max_mtime, d.nodes[i].max_mtime)
+        if role == BLOAT { continue }
         if role == MANAGED_DATA && d.nodes[p].role != MANAGED_DATA { continue }
         // Propagate checkout markers only inside the enclosing cache.
         if (d.nodes[p].role == INSIDE || d.nodes[p].role == BLOAT) && (d.nodes[i].marks & GIT) != 0 {
@@ -252,6 +303,8 @@ pub struct Filters {
     categories: u32 = 0
     query: str = ""
     trees: bool = false
+    recent_cutoff: u64 = 0
+    recent_only: bool = false
 }
 
 fn Filters.active(f: Filters) -> bool { f.trees || f.age != 0 || f.size != 0 || f.categories != 0 || f.query != "" }
@@ -286,6 +339,7 @@ pub fn Disk.measure(mut d: Disk, f: Filters, scope: u32) {
         d.items[ix].matched = false
         let bytes = d.bytes(it.node)
         if (it.kind == .Tree) != f.trees || it.gone || bytes == 0 || bytes < MIN_BYTES[f.size] || it.age_days(d.now) < AGES[f.age] { continue }
+        if f.recent_only && f.recent_cutoff > 0 && d.recent_bytes(it.node) == 0 { continue }
         if !d.under(it.node, scope) { continue }
         if f.query != "" {
             let where = if it.inspect_only { d.path(it.node) } else { d.below(it.node) }
@@ -318,12 +372,49 @@ fn Disk.covered(d: Disk, node: u32) -> bool {
     false
 }
 
+/// Recomputes `recent` bytes for every node from `cutoff` (Unix seconds). Zero clears all recent counts.
+pub fn Disk.compute_recent(mut d: Disk, cutoff: u64) {
+    let n = d.nodes.len()
+    if cutoff == 0 {
+        for i in 0..n { d.nodes[i].recent = 0 }
+        return
+    }
+    let alive = Vec.filled<bool>(n, true)
+    for i in 0..n {
+        d.nodes[i].recent = 0
+        if d.nodes[i].role == UNSEEN || d.nodes[i].removed || (i > 0 && !alive[d.nodes[i].parent.to_u64()]) {
+            alive[i] = false
+            continue
+        }
+        if !d.nodes[i].dir && d.nodes[i].mtime >= cutoff {
+            d.nodes[i].recent = d.nodes[i].bytes
+        }
+    }
+    for lf in d.loose_files {
+        let idx = lf.node.to_u64()
+        if idx < n && alive[idx] && lf.mtime >= cutoff {
+            d.nodes[idx].recent += lf.bytes
+        }
+    }
+    for k in 1..n {
+        let i = n - k
+        let r = d.nodes[i].recent
+        if r > 0 {
+            let p = d.nodes[i].parent.to_u64()
+            d.nodes[p].recent += r
+        }
+    }
+}
+
 /// Takes a folder that went to the Trash out of every total.
 pub fn Disk.remove(mut d: Disk, node: u32) {
     let bytes = d.bytes(node)
+    let recent = d.recent_bytes(node)
     let i = node.to_u64()
+    d.nodes[i].removed = true
     loop {
         d.nodes[i].bytes = d.nodes[i].bytes.saturating_sub(bytes)
+        d.nodes[i].recent = d.nodes[i].recent.saturating_sub(recent)
         if i == 0 { break }
         i = d.nodes[i].parent.to_u64()
         continue()
@@ -365,5 +456,8 @@ pub fn Disk.below(d: Disk, node: u32) -> str {
 
 pub fn Disk.bytes(d: Disk, node: u32) -> u64 { d.nodes[node.to_u64()].bytes }
 pub fn Disk.bloat(d: Disk, node: u32) -> u64 { d.nodes[node.to_u64()].bloat }
+pub fn Disk.mtime(d: Disk, node: u32) -> u64 { d.nodes[node.to_u64()].mtime }
+pub fn Disk.max_mtime(d: Disk, node: u32) -> u64 { d.nodes[node.to_u64()].max_mtime }
+pub fn Disk.recent_bytes(d: Disk, node: u32) -> u64 { d.nodes[node.to_u64()].recent }
 pub fn Disk.parent(d: Disk, node: u32) -> u32 { d.nodes[node.to_u64()].parent }
 pub fn Disk.is_dir(d: Disk, node: u32) -> bool { d.nodes[node.to_u64()].dir }

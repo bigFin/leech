@@ -31,13 +31,16 @@ pub fn dress_flow(sh: ui.Window) -> bool needs { Skin } {
     Skin.register(sh.core.host_handle(), FLOW, FLOW_SHADER, "flow_fs") == FLOW
 }
 
-priv fn vessel_mark(c: Cell, r: ui.Rect, alpha: f32, hot: bool, picked: bool, time: f32) -> ui.PaintRect {
+priv fn vessel_mark(c: Cell, r: ui.Rect, alpha: f32, hot: bool, picked: bool, time: f32, recent_mode: bool) -> ui.PaintRect {
     let t = time - std.f32.floor(time / 8.0) * 8.0
     let bits = (c.top % 32) + (if hot { 32 } else { 0 }) + (if picked { 64 } else { 0 }) + (if c.group { 128 } else { 0 }) + (if c.node == REST { 256 } else { 0 }) + (if c.depth == 0 { 512 } else { 0 })
+    let encoded: f32 = if !recent_mode { bits.to_f32() }
+        else if c.recent > 0.0 { -((bits + 1).to_f32()) }
+        else { -((bits + 1025).to_f32()) }
     ui.PaintRect {
         at: r, material: VESSEL, radius: c.contact, border_w: 1.0 + t
         fill: ui.Color { r: std.num.clamp(c.level, 0.0, 1.0), g: c.wave[0], b: c.wave[1], a: alpha }
-        border_color: ui.Color { r: c.wave[2], g: c.stir, b: bits.to_f32(), a: 1.0 }
+        border_color: ui.Color { r: c.wave[2], g: c.stir, b: encoded, a: 1.0 }
     }
 }
 
@@ -51,10 +54,10 @@ priv fn category_mark(b: Bar, k: Kind, w: f32, dim: f32, time: f32) -> ui.PaintR
     }
 }
 
-priv fn halo_mark(r: ui.Rect, strength: f32, white: bool) -> ui.PaintRect {
+priv fn halo_mark(r: ui.Rect, strength: f32, white: bool, cyan: bool) -> ui.PaintRect {
     ui.PaintRect {
         at: ui.Rect.new(r.x - REACH, r.y - REACH, r.w + 2.0 * REACH, r.h + 2.0 * REACH), material: HALO
-        fill: ui.Color { r: strength, g: if white { 1.0 } else { 0.0 }, b: 0.0, a: 1.0 }
+        fill: ui.Color { r: strength, g: if white { 1.0 } else { 0.0 }, b: if cyan { 1.0 } else { 0.0 }, a: 1.0 }
     }
 }
 
@@ -105,7 +108,10 @@ fragment QuadFOut vessel_fs(
     float level = float(q.fill.x) / max(alpha, 1e-4f);
     float3 wave = float3(float(q.fill.y) / max(alpha, 1e-4f), float(q.fill.z) / max(alpha, 1e-4f), float(q.second_ink.x));
     float stir = float(q.second_ink.y);
-    uint bits = uint(float(q.second_ink.z) + 0.5f);
+    float raw_bits = float(q.second_ink.z);
+    bool recent_hue = raw_bits < -0.5f && raw_bits > -1024.5f;
+    bool dim_old = raw_bits <= -1024.5f;
+    uint bits = dim_old ? (uint(-raw_bits + 0.5f) - 1025u) : (recent_hue ? (uint(-raw_bits + 0.5f) - 1u) : uint(raw_bits + 0.5f));
     float seed = float(bits & 31u);
     bool hot = (bits & 32u) != 0u, picked = (bits & 64u) != 0u, group = (bits & 128u) != 0u, rest = (bits & 256u) != 0u, outer = (bits & 512u) != 0u;
     float time = float(q.border.x) - 1.0f;
@@ -127,6 +133,8 @@ fragment QuadFOut vessel_fs(
     float3 c;
     if (group) {
         c = mix(float3(0.0072f, 0.0050f, 0.0055f), float3(0.0052f, 0.0036f, 0.0040f), down);
+        if (recent_hue) c += float3(0.0020f, 0.0095f, 0.0135f);
+        if (dim_old) c *= 0.48f;
         if (hot) c *= 1.7f;
     } else {
         float tone = 0.80f + 0.40f * hash1(seed + 3.0f);
@@ -134,6 +142,7 @@ fragment QuadFOut vessel_fs(
         c *= 0.62f + 0.38f * smoothstep(0.0f, 0.22f * small + 2.0f, inset);
         c += fine * 0.0065f * exp(-length(p / float2(size.x * 0.55f, size.y * 0.35f + 14.0f)) * 1.6f);
         if (rest) c *= 0.5f;
+        if (dim_old) c *= 0.45f;
         if (hot) c *= 1.6f;
     }
 
@@ -178,7 +187,9 @@ fragment QuadFOut vessel_fs(
         float face = clamp(0.5f + (p.y - back) / (2.0f * aa), 0.0f, 1.0f) * (1.0f - wet);
 
         float sunk = max(p.y - max(front, 0.0f), 0.0f);
-        float3 fresh = float3(0.86f, 0.018f, 0.030f), rich = float3(0.42f, 0.0040f, 0.014f), deep = float3(0.050f, 0.0009f, 0.0042f);
+        float3 fresh = recent_hue ? float3(0.025f, 0.74f, 0.92f) : float3(0.86f, 0.018f, 0.030f);
+        float3 rich = recent_hue ? float3(0.008f, 0.34f, 0.48f) : float3(0.42f, 0.0040f, 0.014f);
+        float3 deep = recent_hue ? float3(0.002f, 0.048f, 0.082f) : float3(0.050f, 0.0009f, 0.0042f);
         float reach = clamp(size.y * 0.9f, 40.0f, 420.0f);
         float3 blood = mix(fresh, rich, smoothstep(0.0f, reach * 0.42f, sunk));
         blood = mix(blood, deep, smoothstep(reach * 0.22f, reach, sunk));
@@ -192,28 +203,33 @@ fragment QuadFOut vessel_fs(
             float n1 = noise2(g * float2(1.0f, 1.7f) + float2(drift, cos(PI2 * turn) * 0.6f));
             float n2 = noise2(turned(g) * 2.1f + float2(-cos(PI2 * turn) * 0.8f, drift));
             float ridge = 1.0f - abs(n1 + n2 - 1.0f) * 2.6f;
-            blood += fine * float3(0.60f, 0.040f, 0.035f) * pow(clamp(ridge, 0.0f, 1.0f), 3.0f) * exp(-sunk / (reach * 0.20f)) * 0.62f;
+            float3 caust = recent_hue ? float3(0.06f, 0.54f, 0.68f) : float3(0.60f, 0.040f, 0.035f);
+            blood += fine * caust * pow(clamp(ridge, 0.0f, 1.0f), 3.0f) * exp(-sunk / (reach * 0.20f)) * 0.62f;
             // Slow darker clouds in the depth.
             float2 h2 = turned(float2(p.x, p.y * 1.4f)) * 0.011f + seed * 3.0f + float2(drift * 0.25f, 0.0f);
             blood *= 1.0f - fine * 0.36f * smoothstep(0.30f, 0.80f, 0.68f * noise2(h2) + 0.32f * noise2(turned(h2) * 2.3f));
             // Bubbles.
+            float3 bub = recent_hue ? float3(0.22f, 0.78f, 0.92f) : float3(0.75f, 0.16f, 0.13f);
             for (int i = 0; i < 5 && stir > 0.03f; i++) {
                 float h = hash1(seed * 7.0f + float(i) * 13.7f), rise = fract(turn * float(1 + i % 3) + h);
                 float2 at = float2((0.08f + 0.84f * hash1(h * 91.0f)) * size.x + sin(rise * 19.0f + h * 6.0f) * 3.0f, size.y - rise * (size.y - front));
                 float br = 1.1f + 2.4f * hash1(h * 37.0f), dist = length(p - at);
                 float ring = smoothstep(br + 0.7f, br, dist) * (0.25f + 0.75f * smoothstep(br * 0.4f, br, dist));
-                blood += float3(0.75f, 0.16f, 0.13f) * ring * smoothstep(0.03f, 0.3f, stir) * smoothstep(1.0f, 0.9f, rise) * smoothstep(0.0f, 0.06f, rise);
+                blood += bub * ring * smoothstep(0.03f, 0.3f, stir) * smoothstep(1.0f, 0.9f, rise) * smoothstep(0.0f, 0.06f, rise);
             }
         }
         if (!brim) {
             // The bright skin just below the surface.
-            blood += float3(0.62f, 0.080f, 0.055f) * exp(-sunk / 2.2f) + float3(0.20f, 0.012f, 0.010f) * exp(-sunk / (9.0f + 8.0f * fine));
+            float3 surf1 = recent_hue ? float3(0.12f, 0.62f, 0.76f) : float3(0.62f, 0.080f, 0.055f);
+            float3 surf2 = recent_hue ? float3(0.025f, 0.18f, 0.24f) : float3(0.20f, 0.012f, 0.010f);
+            blood += surf1 * exp(-sunk / 2.2f) + surf2 * exp(-sunk / (9.0f + 8.0f * fine));
             // The air above it glows.
             float over = max(back - p.y, 0.0f);
-            c += float3(0.110f, 0.0060f, 0.0072f) * exp(-over / (7.0f + small * 0.05f)) * (1.0f - wet) * smoothstep(0.0f, 0.04f, level);
+            float3 airGlow = recent_hue ? float3(0.010f, 0.095f, 0.130f) : float3(0.110f, 0.0060f, 0.0072f);
+            c += airGlow * exp(-over / (7.0f + small * 0.05f)) * (1.0f - wet) * smoothstep(0.0f, 0.04f, level);
         }
         float across = clamp((p.y - back) / max(front - back, 0.5f), 0.0f, 1.0f);
-        float3 skin = mix(float3(0.36f, 0.016f, 0.020f), float3(1.0f, 0.215f, 0.150f), across);
+        float3 skin = recent_hue ? mix(float3(0.020f, 0.32f, 0.44f), float3(0.38f, 0.96f, 1.0f), across) : mix(float3(0.36f, 0.016f, 0.020f), float3(1.0f, 0.215f, 0.150f), across);
         if (hot) blood *= 1.22f;
         c = mix(mix(c, skin, face), blood, wet);
         wet = max(wet, face);
@@ -231,15 +247,19 @@ fragment QuadFOut vessel_fs(
     // Reflections on the front of the glass.
     if (!group && fine > 0.0f) {
         float streak = smoothstep(3.0f, 7.0f, p.x) * smoothstep(13.0f + size.x * 0.02f, 8.0f, p.x) * smoothstep(5.0f, 30.0f, p.y) * smoothstep(5.0f, 60.0f, size.y - p.y);
-        c += fine * streak * mix(0.0045f, 0.055f, wet) * float3(1.0f, 0.72f, 0.70f);
-        c += fine * exp(-p.y / 5.0f) * mix(0.004f, 0.045f, wet) * float3(1.0f, 0.75f, 0.72f);
+        float3 refl = recent_hue ? float3(0.72f, 0.96f, 1.0f) : float3(1.0f, 0.72f, 0.70f);
+        c += fine * streak * mix(0.0045f, 0.055f, wet) * refl;
+        c += fine * exp(-p.y / 5.0f) * mix(0.004f, 0.045f, wet) * refl;
     }
     float rim = clamp(0.5f - (d + 1.0f) / (2.0f * aa), 0.0f, 1.0f);
     float ring = clamp(inside - rim, 0.0f, 1.0f);
     float3 edge = mix(float3(0.056f, 0.040f, 0.042f), float3(0.022f, 0.015f, 0.016f), down);
     if (group && !outer) edge *= 0.62f;
-    edge = mix(edge, mix(float3(1.0f, 0.13f, 0.11f), float3(0.30f, 0.006f, 0.016f), smoothstep(0.0f, 0.9f, down)), wet * 0.85f);
-    if (hot) edge = mix(edge, float3(0.62f, 0.50f, 0.47f), 0.62f);
+    if (dim_old) edge *= 0.50f;
+    if (group && recent_hue) edge = mix(edge, float3(0.08f, 0.56f, 0.70f), 0.72f);
+    float3 wetEdge = recent_hue ? mix(float3(0.18f, 0.92f, 1.0f), float3(0.015f, 0.26f, 0.36f), smoothstep(0.0f, 0.9f, down)) : mix(float3(1.0f, 0.13f, 0.11f), float3(0.30f, 0.006f, 0.016f), smoothstep(0.0f, 0.9f, down));
+    edge = mix(edge, wetEdge, wet * 0.85f);
+    if (hot) edge = mix(edge, recent_hue ? float3(0.55f, 0.95f, 1.0f) : float3(0.62f, 0.50f, 0.47f), 0.62f);
     c = mix(c, edge, ring * (0.35f + 0.65f * smoothstep(4.0f, 14.0f, small)));
     if (picked) {
         float band = clamp(0.5f - (d + 2.25f) / (2.0f * aa), 0.0f, 1.0f);
@@ -269,7 +289,7 @@ fragment QuadFOut halo_fs(
     float d = sdf_rrect(pt - q.rect.xy - q.rect.zw * 0.5f, half_size, 6.0f, false);
     if (d <= 0.0f || d >= 34.0f) discard_fragment();
     float fall = (exp(-d / 4.5f) * 0.55f + exp(-d / 15.0f) * 0.45f) * smoothstep(34.0f, 14.0f, d);
-    float3 hue = float(q.fill.y) > 0.5f ? float3(0.30f, 0.26f, 0.24f) : float3(0.40f, 0.010f, 0.018f);
+    float3 hue = float(q.fill.y) > 0.5f ? float3(0.30f, 0.26f, 0.24f) : (float(q.fill.z) > 0.5f ? float3(0.020f, 0.32f, 0.44f) : float3(0.40f, 0.010f, 0.018f));
     float3 c = hue * fall * float(q.fill.x) * cover;
     c = max(c + ign_dither(in.pos.xy) * 0.077f, 0.0f);
     return QuadFOut { float4(c, 0.0f), float4(0.0f) };
@@ -394,7 +414,8 @@ fragment QuadFOut flow_fs(
         cover *= max((1.f-smoothstep(5.f,15.f,r))*.35f,max(meniscus,ripple)) * aux.x;
     } else {
         uint flags = uint(data.z);
-        bool active = (flags&1u)!=0u, hot = (flags&2u)!=0u, large = (flags&4u)!=0u;
+        bool active = (flags&1u)!=0u, hot = (flags&2u)!=0u, large = (flags&4u)!=0u, recent = (flags&8u)!=0u, dim_old = (flags&16u)!=0u;
+        float3 cyan = float3(.03,.76,.95), cyan_light = float3(.42,.96,1.f);
         float2 center = p - size*.5f;
         center.y += aux.z*.5f;
         float2 dim = data.xy*.5f;
@@ -411,18 +432,27 @@ fragment QuadFOut flow_fs(
         cover *= 1.f-smoothstep(-.45f,.55f,mask);
         if (dist>0.f && shift>0.f) {
             cover = 1.f;
-            c = active ? mix(float3(.13,.001,.012),red,.43f+.41f*cos(local.x*.028f+t*1.57f)) : float3(.067,.029,.045);
-            c += light*(active?.7f:.19f)*exp(-abs(shift-aux.z)*1.7f);
+            if (recent) {
+                c = mix(float3(.006,.08,.13),cyan,.43f+.41f*cos(local.x*.028f+t*1.57f));
+                c += cyan_light*.7f*exp(-abs(shift-aux.z)*1.7f);
+            } else {
+                c = active ? mix(float3(.13,.001,.012),red,.43f+.41f*cos(local.x*.028f+t*1.57f)) : float3(.067,.029,.045);
+                c += light*(active?.7f:.19f)*exp(-abs(shift-aux.z)*1.7f);
+                if (dim_old) c *= .42f;
+            }
         } else {
-            float seed = float(flags>>4u);
+            float seed = float(flags>>5u);
             float tone = .57f+.38f*cos(seed*2.35f);
             float swirl = sin(local.x*.025f+sin(local.y*.07f+t*1.57f)+t*1.57f+seed);
             float vein = sin(local.y*.27f+swirl*2.7f+sin(local.x*.08f-t*1.57f));
             c = float3(.052,.031,.047)*(tone+.12f*swirl);
-            if (active) c = red*max(.025f,tone*.62f+.105f*swirl+.072f*vein)+float3(.052,.001,.01);
-            if (large) c = mix(red,light,.55f+.4f*swirl);
-            if (hot) c += float3(.18,.044,.021);
-            c += (hot?float3(1,.8,.66):active?light:float3(.15,.077,.082))*exp(-abs(dist)*1.5f);
+            if (recent) c = cyan*max(.04f,tone*.62f+.105f*swirl+.072f*vein)+float3(.004,.04,.06);
+            else if (active) c = red*max(.025f,tone*.62f+.105f*swirl+.072f*vein)+float3(.052,.001,.01);
+            if (!recent && large) c = mix(red,light,.55f+.4f*swirl);
+            if (dim_old) c *= .42f;
+            if (hot) c += recent ? float3(.04,.16,.20) : float3(.18,.044,.021);
+            float3 rim_c = hot ? float3(1,.8,.66) : recent ? cyan_light : active ? light : dim_old ? float3(.07,.04,.045) : float3(.15,.077,.082);
+            c += rim_c*exp(-abs(dist)*1.5f);
         }
     }
     if (data.z >= 0.f) cover *= float(q.radii.x);
@@ -493,7 +523,10 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     var level = fill.x / max(alpha, 1e-4);
     var wave = vec3<f32>(fill.y / max(alpha, 1e-4), fill.z / max(alpha, 1e-4), sec.x);
     let stir = sec.y;
-    let bits = u32(sec.z + 0.5);
+    let raw_bits = sec.z;
+    let recent_hue = raw_bits < -0.5 && raw_bits > -1024.5;
+    let dim_old = raw_bits <= -1024.5;
+    let bits = select(select(u32(raw_bits + 0.5), u32(-raw_bits + 0.5) - 1u, recent_hue), u32(-raw_bits + 0.5) - 1025u, dim_old);
     let seed = f32(bits & 31u);
     let hot = (bits & 32u) != 0u;
     let picked = (bits & 64u) != 0u;
@@ -520,6 +553,8 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     var c = vec3<f32>(0.0);
     if (group) {
         c = mix(vec3<f32>(0.0072, 0.0050, 0.0055), vec3<f32>(0.0052, 0.0036, 0.0040), down);
+        if (recent_hue) { c += vec3<f32>(0.0020, 0.0095, 0.0135); }
+        if (dim_old) { c *= 0.48; }
         if (hot) { c *= 1.7; }
     } else {
         let tone = 0.80 + 0.40 * lx_hash1(seed + 3.0);
@@ -527,6 +562,7 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         c *= 0.62 + 0.38 * smoothstep(0.0, 0.22 * small + 2.0, inset);
         c += fine * 0.0065 * exp(-length(p / vec2<f32>(size.x * 0.55, size.y * 0.35 + 14.0)) * 1.6);
         if (rest) { c *= 0.5; }
+        if (dim_old) { c *= 0.45; }
         if (hot) { c *= 1.6; }
     }
 
@@ -572,9 +608,9 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         let face = clamp(0.5 + (p.y - back) / (2.0 * aa), 0.0, 1.0) * (1.0 - wet);
 
         let sunk = max(p.y - max(front, 0.0), 0.0);
-        let fresh = vec3<f32>(0.86, 0.018, 0.030);
-        let rich = vec3<f32>(0.42, 0.0040, 0.014);
-        let deep = vec3<f32>(0.050, 0.0009, 0.0042);
+        let fresh = select(vec3<f32>(0.86, 0.018, 0.030), vec3<f32>(0.025, 0.74, 0.92), recent_hue);
+        let rich = select(vec3<f32>(0.42, 0.0040, 0.014), vec3<f32>(0.008, 0.34, 0.48), recent_hue);
+        let deep = select(vec3<f32>(0.050, 0.0009, 0.0042), vec3<f32>(0.002, 0.048, 0.082), recent_hue);
         let reach = clamp(size.y * 0.9, 40.0, 420.0);
         var blood = mix(fresh, rich, smoothstep(0.0, reach * 0.42, sunk));
         blood = mix(blood, deep, smoothstep(reach * 0.22, reach, sunk));
@@ -588,11 +624,13 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
             let n1 = lx_noise2(g * vec2<f32>(1.0, 1.7) + vec2<f32>(drift, cos(LX_PI2 * turn) * 0.6));
             let n2 = lx_noise2(lx_turned(g) * 2.1 + vec2<f32>(-cos(LX_PI2 * turn) * 0.8, drift));
             let ridge = 1.0 - abs(n1 + n2 - 1.0) * 2.6;
-            blood += fine * vec3<f32>(0.60, 0.040, 0.035) * pow(clamp(ridge, 0.0, 1.0), 3.0) * exp(-sunk / (reach * 0.20)) * 0.62;
+            let caust = select(vec3<f32>(0.60, 0.040, 0.035), vec3<f32>(0.06, 0.54, 0.68), recent_hue);
+            blood += fine * caust * pow(clamp(ridge, 0.0, 1.0), 3.0) * exp(-sunk / (reach * 0.20)) * 0.62;
             // Slow darker clouds in the depth.
             let h2 = lx_turned(vec2<f32>(p.x, p.y * 1.4)) * 0.011 + vec2<f32>(seed * 3.0 + drift * 0.25, 0.0);
             blood *= 1.0 - fine * 0.36 * smoothstep(0.30, 0.80, 0.68 * lx_noise2(h2) + 0.32 * lx_noise2(lx_turned(h2) * 2.3));
             // Bubbles.
+            let bub = select(vec3<f32>(0.75, 0.16, 0.13), vec3<f32>(0.22, 0.78, 0.92), recent_hue);
             for (var i = 0; i < 5; i++) {
                 if (stir <= 0.03) { break; }
                 let h = lx_hash1(seed * 7.0 + f32(i) * 13.7);
@@ -601,18 +639,21 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
                 let br = 1.1 + 2.4 * lx_hash1(h * 37.0);
                 let dist = length(p - at);
                 let ring = lx_back(br + 0.7, br, dist) * (0.25 + 0.75 * smoothstep(br * 0.4, br, dist));
-                blood += vec3<f32>(0.75, 0.16, 0.13) * ring * smoothstep(0.03, 0.3, stir) * lx_back(1.0, 0.9, rise) * smoothstep(0.0, 0.06, rise);
+                blood += bub * ring * smoothstep(0.03, 0.3, stir) * lx_back(1.0, 0.9, rise) * smoothstep(0.0, 0.06, rise);
             }
         }
         if (!brim) {
             // The bright skin just below the surface.
-            blood += vec3<f32>(0.62, 0.080, 0.055) * exp(-sunk / 2.2) + vec3<f32>(0.20, 0.012, 0.010) * exp(-sunk / (9.0 + 8.0 * fine));
+            let surf1 = select(vec3<f32>(0.62, 0.080, 0.055), vec3<f32>(0.12, 0.62, 0.76), recent_hue);
+            let surf2 = select(vec3<f32>(0.20, 0.012, 0.010), vec3<f32>(0.025, 0.18, 0.24), recent_hue);
+            blood += surf1 * exp(-sunk / 2.2) + surf2 * exp(-sunk / (9.0 + 8.0 * fine));
             // The air above it glows.
             let over = max(back - p.y, 0.0);
-            c += vec3<f32>(0.110, 0.0060, 0.0072) * exp(-over / (7.0 + small * 0.05)) * (1.0 - wet) * smoothstep(0.0, 0.04, level);
+            let air_glow = select(vec3<f32>(0.110, 0.0060, 0.0072), vec3<f32>(0.010, 0.095, 0.130), recent_hue);
+            c += air_glow * exp(-over / (7.0 + small * 0.05)) * (1.0 - wet) * smoothstep(0.0, 0.04, level);
         }
         let across = clamp((p.y - back) / max(front - back, 0.5), 0.0, 1.0);
-        let skin = mix(vec3<f32>(0.36, 0.016, 0.020), vec3<f32>(1.0, 0.215, 0.150), across);
+        let skin = select(mix(vec3<f32>(0.36, 0.016, 0.020), vec3<f32>(1.0, 0.215, 0.150), across), mix(vec3<f32>(0.020, 0.32, 0.44), vec3<f32>(0.38, 0.96, 1.0), across), recent_hue);
         if (hot) { blood *= 1.22; }
         c = mix(mix(c, skin, face), blood, wet);
         wet = max(wet, face);
@@ -630,15 +671,19 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     // Reflections on the front of the glass.
     if (!group && fine > 0.0) {
         let streak = smoothstep(3.0, 7.0, p.x) * lx_back(13.0 + size.x * 0.02, 8.0, p.x) * smoothstep(5.0, 30.0, p.y) * smoothstep(5.0, 60.0, size.y - p.y);
-        c += fine * streak * mix(0.0045, 0.055, wet) * vec3<f32>(1.0, 0.72, 0.70);
-        c += fine * exp(-p.y / 5.0) * mix(0.004, 0.045, wet) * vec3<f32>(1.0, 0.75, 0.72);
+        let refl = select(vec3<f32>(1.0, 0.72, 0.70), vec3<f32>(0.72, 0.96, 1.0), recent_hue);
+        c += fine * streak * mix(0.0045, 0.055, wet) * refl;
+        c += fine * exp(-p.y / 5.0) * mix(0.004, 0.045, wet) * refl;
     }
     let rim = clamp(0.5 - (d + 1.0) / (2.0 * aa), 0.0, 1.0);
     let ring = clamp(inside - rim, 0.0, 1.0);
     var edge = mix(vec3<f32>(0.056, 0.040, 0.042), vec3<f32>(0.022, 0.015, 0.016), down);
     if (group && !outer) { edge *= 0.62; }
-    edge = mix(edge, mix(vec3<f32>(1.0, 0.13, 0.11), vec3<f32>(0.30, 0.006, 0.016), smoothstep(0.0, 0.9, down)), wet * 0.85);
-    if (hot) { edge = mix(edge, vec3<f32>(0.62, 0.50, 0.47), 0.62); }
+    if (dim_old) { edge *= 0.50; }
+    if (group && recent_hue) { edge = mix(edge, vec3<f32>(0.08, 0.56, 0.70), 0.72); }
+    let wet_edge = select(mix(vec3<f32>(1.0, 0.13, 0.11), vec3<f32>(0.30, 0.006, 0.016), smoothstep(0.0, 0.9, down)), mix(vec3<f32>(0.18, 0.92, 1.0), vec3<f32>(0.015, 0.26, 0.36), smoothstep(0.0, 0.9, down)), recent_hue);
+    edge = mix(edge, wet_edge, wet * 0.85);
+    if (hot) { edge = mix(edge, select(vec3<f32>(0.62, 0.50, 0.47), vec3<f32>(0.55, 0.95, 1.0), recent_hue), 0.62); }
     c = mix(c, edge, ring * (0.35 + 0.65 * smoothstep(4.0, 14.0, small)));
     if (picked) {
         let band = clamp(0.5 - (d + 2.25) / (2.0 * aa), 0.0, 1.0);
@@ -674,7 +719,7 @@ fn halo_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let d = sdf_rrect(pt - q.rect.xy - q.rect.zw * 0.5, half_size, 6.0, false);
     if (d <= 0.0 || d >= 34.0) { return vec4<f32>(0.0); }
     let fall = (exp(-d / 4.5) * 0.55 + exp(-d / 15.0) * 0.45) * lx_back(34.0, 14.0, d);
-    let hue = select(vec3<f32>(0.40, 0.010, 0.018), vec3<f32>(0.30, 0.26, 0.24), fill.y > 0.5);
+    let hue = select(select(vec3<f32>(0.40, 0.010, 0.018), vec3<f32>(0.020, 0.32, 0.44), fill.z > 0.5), vec3<f32>(0.30, 0.26, 0.24), fill.y > 0.5);
     var c = hue * fall * fill.x * cover;
     c = max(c + vec3<f32>(ign_dither(in.pos.xy) * 0.077), vec3<f32>(0.0));
     return vec4<f32>(c, 0.0);
@@ -845,6 +890,10 @@ fn flow_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         let is_active = (flags & 1u) != 0u;
         let hot = (flags & 2u) != 0u;
         let large = (flags & 4u) != 0u;
+        let recent = (flags & 8u) != 0u;
+        let dim_old = (flags & 16u) != 0u;
+        let cyan = vec3<f32>(0.03, 0.76, 0.95);
+        let cyan_light = vec3<f32>(0.42, 0.96, 1.0);
         var center = p - size * 0.5;
         center.y += aux.z * 0.5;
         let dim = data.xy * 0.5;
@@ -863,18 +912,28 @@ fn flow_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         cover *= 1.0 - smoothstep(-0.45, 0.55, mask);
         if (dist > 0.0 && shift > 0.0) {
             cover = 1.0;
-            c = select(vec3<f32>(0.067, 0.029, 0.045), mix(vec3<f32>(0.13, 0.001, 0.012), red, 0.43 + 0.41 * cos(local.x * 0.028 + t * 1.57)), is_active);
-            c += light * select(0.19, 0.7, is_active) * exp(-abs(shift - aux.z) * 1.7);
+            if (recent) {
+                c = mix(vec3<f32>(0.006, 0.08, 0.13), cyan, 0.43 + 0.41 * cos(local.x * 0.028 + t * 1.57));
+                c += cyan_light * 0.7 * exp(-abs(shift - aux.z) * 1.7);
+            } else {
+                c = select(vec3<f32>(0.067, 0.029, 0.045), mix(vec3<f32>(0.13, 0.001, 0.012), red, 0.43 + 0.41 * cos(local.x * 0.028 + t * 1.57)), is_active);
+                c += light * select(0.19, 0.7, is_active) * exp(-abs(shift - aux.z) * 1.7);
+                if (dim_old) { c *= 0.42; }
+            }
         } else {
-            let seed = f32(flags >> 4u);
+            let seed = f32(flags >> 5u);
             let tone = 0.57 + 0.38 * cos(seed * 2.35);
             let swirl = sin(local.x * 0.025 + sin(local.y * 0.07 + t * 1.57) + t * 1.57 + seed);
             let vein = sin(local.y * 0.27 + swirl * 2.7 + sin(local.x * 0.08 - t * 1.57));
             c = vec3<f32>(0.052, 0.031, 0.047) * (tone + 0.12 * swirl);
-            if (is_active) { c = red * max(0.025, tone * 0.62 + 0.105 * swirl + 0.072 * vein) + vec3<f32>(0.052, 0.001, 0.01); }
-            if (large) { c = mix(red, light, 0.55 + 0.4 * swirl); }
-            if (hot) { c += vec3<f32>(0.18, 0.044, 0.021); }
-            c += select(select(vec3<f32>(0.15, 0.077, 0.082), light, is_active), vec3<f32>(1.0, 0.8, 0.66), hot) * exp(-abs(dist) * 1.5);
+            if (recent) { c = cyan * max(0.04, tone * 0.62 + 0.105 * swirl + 0.072 * vein) + vec3<f32>(0.004, 0.04, 0.06); }
+            else if (is_active) { c = red * max(0.025, tone * 0.62 + 0.105 * swirl + 0.072 * vein) + vec3<f32>(0.052, 0.001, 0.01); }
+            if (!recent && large) { c = mix(red, light, 0.55 + 0.4 * swirl); }
+            if (dim_old) { c *= 0.42; }
+            if (hot) { c += select(vec3<f32>(0.18, 0.044, 0.021), vec3<f32>(0.04, 0.16, 0.20), recent); }
+            let base_rim = select(vec3<f32>(0.15, 0.077, 0.082), vec3<f32>(0.07, 0.04, 0.045), dim_old);
+            let rim_c = select(select(select(base_rim, light, is_active), cyan_light, recent), vec3<f32>(1.0, 0.8, 0.66), hot);
+            c += rim_c * exp(-abs(dist) * 1.5);
         }
     }
     if (data.z >= 0.0) { cover *= f16x4(q.radii).x; }
