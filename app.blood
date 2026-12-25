@@ -14,14 +14,25 @@ priv const EBB: f32 = 0.95
 /// While the disk is read, the map is laid out again this often, in seconds.
 priv const REFRESH: f32 = 0.16
 
-pub enum Job { Scan, Check { node: u32, path: str, online: bool }, Trash { node: u32, path: str, identity: FolderId }, Reveal { path: str }, OpenFolder { path: str }, Browse { path: str }, ListVolumes, InspectNix, Simulate { ids: Vec<str>, why: str }, Navigate { path: str, mount: Option<u64> } }
-pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, problem: str }, Volumes(Vec<Mount>), NixReport(Vec<str>), Simulation(Vec<str>), Navigated(Navigation) }
+pub enum Job {
+    Scan, Check { node: u32, path: str, online: bool }, Trash { node: u32, path: str, identity: FolderId }, Reveal { path: str }, OpenFolder { path: str },
+    Browse { path: str }, ListVolumes, InspectNix, Simulate { ids: Vec<str>, why: str }, Navigate { path: str, mount: Option<u64> },
+    BrowseRight { path: str }, ListVolumesRight, NavigateRight { path: str, mount: Option<u64> },
+    ScanRight { gen: u64, root: str }, CancelRightScan { gen: u64 },
+    PreflightTransfer { id: u64, dst_dir: str, target_path: str }, StartTransfer(TransferSpec), CancelTransfer,
+}
+pub enum Done {
+    Checked { node: u32, review: Review }, Trashed { node: u32, problem: str }, Volumes(Vec<Mount>), NixReport(Vec<str>), Simulation(Vec<str>), Navigated(Navigation),
+    VolumesRight(Vec<Mount>), NavigatedRight(Navigation),
+    TransferChecked { id: u64, target_exists: bool, dst_writable: bool, dst_space: Space },
+    TransferProgress(TransferProgress), TransferFinished { id: u64, outcome: TransferOutcome },
+}
 
 @derive(Eq) pub enum Msg {
     ToggleFolder(u32), ClearBulk, ReviewBulk, MoveBulk, FileLocation, ReviewList, ThreeD(bool), Replay, Pause, Detail, Large, Trace(u32), Release { x: f32, y: f32 },
     Trees(bool), CheckTree(bool), Search(str), Size(u64), StirCategory { kind: Kind, x: f32 }, Category(Kind), ResetFilters, Layout(bool), Sort, Page(bool), Locate,
     Hover { x: f32, y: f32 }, Leave, Press { x: f32, y: f32 }, Go(u32), Up, Age(u64), Pick(u32), Drain, Reveal, OpenFolder, CopyPath, Rescan,
-    Browse, Home, Volumes, MountAt(u64), DismissNavigation, ShowNix, RefreshNix, CloseNix, Scenario(ScenarioAction) }
+    Browse, Home, Volumes, MountAt(u64), DismissNavigation, ShowNix, RefreshNix, CloseNix, Scenario(ScenarioAction), Compare(CompareMsg) }
 
 /// The size of the whole volume and what is free on it, in bytes. Zero when unknown.
 @derive(Copy) pub struct Space { total: u64 = 0, free: u64 = 0 }
@@ -90,6 +101,7 @@ pub struct App {
     took: f32 = 0.0
     time: f32 = 0.0
     copy_path: Option<str> = .None
+    compare: Compare = Compare {}
     jobs: Vec<Job> = []
 }
 
@@ -98,7 +110,7 @@ pub fn App.map_size(a: App) -> (f32, f32) {
 }
 
 fn App.map_rect(a: App) -> ui.Rect {
-    let (w, h) = a.map_size()
+    let (w, h) = a.pane_map_size(.Left)
     ui.Rect.new(0.0, 0.0, w, h)
 }
 
@@ -111,11 +123,17 @@ pub fn App.resize(mut a: App, w: f32, h: f32) {
     a.lay_out(false)
     a.page = 0
     for c in mut a.cells { c.at = c.rect; c.now = c.rest }
+    if a.compare.open {
+        a.compare.right.zoom = 1.0
+        a.compare.right.past.clear()
+        a.compare_layout_right()
+        for c in mut a.compare.right.cells { c.at = c.rect; c.now = c.rest }
+    }
 }
 
 /// Rebuilds the cells. A cell that was there before keeps its liquid and glides to its new place.
 fn App.lay_out(mut a: App, changed: bool) {
-    let (w, h) = a.map_size()
+    let (w, h) = a.pane_map_size(.Left)
     let next = cells(a.disk, a.focus, w, h, a.matches_only)
     let before: std.Map<u32, u32> = std.Map.new()
     for i in 0..a.cells.len() { if a.cells[i].node != REST { before.insert(a.cells[i].top, i.to_u32()) } }
@@ -169,10 +187,16 @@ pub fn App.grew(mut a: App, reading: bool) {
     a.disk.finish()
     if a.focus != 0 || a.filters.active() { a.refilter() } else { a.collect_results() }
     a.lay_out(true)
+    if a.compare.open && a.compare.shared_scale { a.compare_layout_right() }
 }
 
 pub fn App.take(mut a: App, move done: Done) {
     match move done {
+        .VolumesRight(m) => a.compare_take(.VolumesRight(move m))
+        .NavigatedRight(r) => a.compare_take(.NavigatedRight(move r))
+        .TransferChecked { id, target_exists, dst_writable, dst_space } => a.compare_take(.TransferChecked { id, target_exists, dst_writable, dst_space })
+        .TransferProgress(p) => a.compare_take(.TransferProgress(move p))
+        .TransferFinished { id, outcome } => a.compare_take(.TransferFinished { id, outcome: move outcome })
         .Simulation(lines) => { a.nix_loading = false; if a.scenario.open { a.scenario.receive(lines) } }
         .NixReport(lines) => { a.nix_loading = false; a.nix_lines = move lines }
         .Volumes(mounts) => {
@@ -316,6 +340,15 @@ pub fn App.act(mut a: App, msg: Msg) {
         }
         return
     }
+    if a.compare.draft.is_some() {
+        match msg {
+            .Up => { a.compare.draft = .None }
+            .Compare(cmsg) => a.compare_act(cmsg)
+            _ => {}
+        }
+        return
+    }
+    if msg is .Compare(cmsg) { a.compare_act(cmsg); return }
     match msg {
         .ShowNix => {
             if !std.os.linux() || a.navigating || (a.busy && !a.reading) { return }
@@ -350,7 +383,7 @@ pub fn App.act(mut a: App, msg: Msg) {
         .FileLocation => { if a.flow.pinned != NONE { a.picked = .Some(a.flow.pinned); a.armed = false; a.note = "" } }
         .ReviewList => { a.review = !a.review }
         .ThreeD(on) => {
-            if !a.flow.enabled || on == a.flow.open && !a.flow.replay { return }
+            if a.compare.open || !a.flow.enabled || on == a.flow.open && !a.flow.replay { return }
             a.flow.open = on
             a.flow.overview = false
             a.flow.replay = false
@@ -415,6 +448,7 @@ pub fn App.act(mut a: App, msg: Msg) {
             if a.reading || on == a.matches_only { return }
             a.matches_only = on
             a.filter_changed()
+            if a.compare.open { a.compare_layout_right() }
         }
         .Sort => { a.oldest = !a.oldest; a.collect_results() }
         .Page(next) => {
@@ -541,7 +575,7 @@ pub fn App.act(mut a: App, msg: Msg) {
             a.jobs.push(.Reveal { path: a.disk.path(node) })
         }
         .Rescan => { if !a.busy { a.start_scan(a.disk.root.clone(), a.disk.now) } }
-        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation | .ShowNix | .RefreshNix | .CloseNix | .Scenario(_) => {}
+        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation | .ShowNix | .RefreshNix | .CloseNix | .Scenario(_) | .Compare(_) => {}
     }
 }
 
@@ -655,7 +689,7 @@ pub fn App.advance(mut a: App, dt: f32) -> bool {
         moving = true
     } else { a.shown = goal }
     let ease = 1.0 - std.f32.exp(-dt * (if a.reading { 7.0 } else { 11.0 }))
-    let (w, h) = a.map_size()
+    let (w, h) = a.pane_map_size(.Left)
     for i in 0..a.cells.len() {
         let c = a.cells[i]
         if c.seen < 1.0 { c.seen = std.num.min(1.0, c.seen + dt * 3.0); moving = true }
@@ -664,6 +698,7 @@ pub fn App.advance(mut a: App, dt: f32) -> bool {
         if !c.group && c.flow(dt) { moving = true }
         a.cells[i] = c
     }
+    if a.compare_advance(dt) { moving = true }
     if moving { a.time += dt }
     moving
 }

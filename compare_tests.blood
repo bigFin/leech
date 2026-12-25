@@ -1,0 +1,374 @@
+namespace leech
+
+priv fn make_disk_tree(root: str, folder_name: str, file_name: str, file_bytes: u64) -> Disk {
+    let d = Disk.new(root, 100)
+    let b0 = Batch.new()
+    b0.add_kid(1, std.bytes.of_str(folder_name).view_of(), true, 0, 0)
+    b0.listed.push(Listed { id: 0, loose: 0, files: 0, newest: 0, marks: 0, kids_at: 0, kids_end: 1, links_at: 0 })
+    d.merge(move b0)
+    let b1 = Batch.new()
+    b1.add_kid(2, std.bytes.of_str(file_name).view_of(), false, file_bytes, 100)
+    b1.listed.push(Listed { id: 1, loose: 0, files: 1, newest: 100, marks: 0, kids_at: 0, kids_end: 1, links_at: 0 })
+    d.merge(move b1)
+    d.finish()
+    d
+}
+
+test "split toggle, secondary pane scan, selection, focus, double-click drill-down and swap" {
+    let a = App {
+        place: "/vol_a", home: "/home/me"
+        disk: make_disk_tree("/vol_a", "media", "film.mkv", 40_000_000)
+        space: Space { total: 100_000_000_000, free: 50_000_000_000 }
+    }
+    a.resize(1440.0, 900.0)
+    assert !a.compare.open && a.compare.right.cells.is_empty()
+    let single_w = a.pane_map_size(.Left).0
+    assert single_w == a.map_size().0
+
+    // Enable split view; left pane shrinks to half width and right pane awaits selection.
+    a.flow.enabled = true
+    a.flow.open = true
+    a.act(.Compare(.Toggle))
+    assert a.compare.open && !a.flow.open && !a.compare.right.loaded()
+    assert a.pane_map_size(.Left).0 < single_w * 0.6
+
+    // Navigate right pane to a second volume and feed a batch + finish.
+    a.take(.NavigatedRight(.Ready {
+        path: "/vol_b", space: Space { total: 200_000_000_000, free: 120_000_000_000 }, whole: true, now: 100
+    }))
+    assert a.compare.right.reading && a.compare.right.place == "/vol_b" && a.compare.right.whole
+    assert a.jobs.len() == 1 && a.jobs[0] is .ScanRight { root: "/vol_b", .. }
+    a.jobs.clear()
+    let rb0 = Batch.new()
+    rb0.add_kid(1, std.bytes.of_str("archives").view_of(), true, 0, 0)
+    rb0.listed.push(Listed { id: 0, loose: 0, files: 0, newest: 0, marks: 0, kids_at: 0, kids_end: 1, links_at: 0 })
+    a.compare.right.disk.merge(move rb0)
+    let rb1 = Batch.new()
+    rb1.add_kid(2, std.bytes.of_str("backup.tar").view_of(), false, 20_000_000, 100)
+    rb1.listed.push(Listed { id: 1, loose: 0, files: 1, newest: 100, marks: 0, kids_at: 0, kids_end: 1, links_at: 0 })
+    a.compare.right.disk.merge(move rb1)
+    a.compare_right_grew(false)
+    assert !a.compare.right.reading && !a.compare.right.cells.is_empty()
+
+    // Single click selects a folder in right pane; second click within double-click window drills in.
+    let rc = a.compare.right.cells[0].at
+    a.act(.Compare(.Press { side: .Right, x: rc.x + 8.0, y: rc.y + 8.0 }))
+    assert a.compare.active == .Right && a.compare.right.picked == Option.Some(1u32) && a.compare.right.focus == 0
+    a.act(.Compare(.Press { side: .Right, x: rc.x + 8.0, y: rc.y + 8.0 }))
+    assert a.compare.right.focus == 1 && a.compare.right.picked.is_none()
+
+    // Navigate back up in right pane without disturbing left pane.
+    a.act(.Compare(.Up(.Right)))
+    assert a.compare.right.focus == 0 && a.focus == 0
+
+    // Pick item on left, swap panes, and verify disks, places, spaces and active side swap cleanly.
+    a.act(.Compare(.PickNode { side: .Left, node: 1 }))
+    assert a.compare.active == .Left && a.picked == Option.Some(1u32)
+    a.act(.Compare(.Swap))
+    assert a.disk.root == "/vol_b" && a.place == "/vol_b" && a.space.total == 200_000_000_000
+    assert a.compare.right.disk.root == "/vol_a" && a.compare.right.place == "/vol_a" && a.compare.right.space.total == 100_000_000_000
+    assert a.compare.active == .Right && a.compare.right.picked == Option.Some(1u32) && a.picked.is_none()
+
+    // Close split restores full single-pane width and clears right cells.
+    a.act(.Compare(.Close))
+    assert !a.compare.open && a.compare.right.cells.is_empty()
+    assert a.pane_map_size(.Left).0 == a.map_size().0
+}
+
+test "shared scale sizes panes proportionally by bytes while independent scale fills both" {
+    let (lw, lh) = shared_pane_size(500.0, 600.0, 1000, 500, true)
+    let (rw, rh) = shared_pane_size(500.0, 600.0, 500, 1000, true)
+    assert lw == 500.0 && lh == 600.0
+    assert rw == 500.0 && (rh - 300.0).abs() < 0.01
+    let (_, qh) = shared_pane_size(500.0, 600.0, 250, 1000, true)
+    assert (qh - 150.0).abs() < 0.01
+    let (_, tiny) = shared_pane_size(500.0, 600.0, 1, 1_000_000, true)
+    assert tiny == 28.0
+    let (_, ind) = shared_pane_size(500.0, 600.0, 250, 1000, false)
+    assert ind == 600.0
+    let (_, zero_h) = shared_pane_size(500.0, 600.0, 0, 1000, true)
+    assert zero_h == 600.0
+
+    let a = App { place: "/big", disk: make_disk_tree("/big", "bigdir", "a.bin", 80_000_000) }
+    a.compare.right.disk = make_disk_tree("/small", "smalldir", "b.bin", 20_000_000)
+    a.compare.right.place = "/small"
+    a.resize(1440.0, 900.0)
+    a.act(.Compare(.Toggle))
+    let (_, h_ind_l) = a.pane_map_size(.Left)
+    let (_, h_ind_r) = a.pane_map_size(.Right)
+    assert h_ind_l == h_ind_r
+
+    a.act(.Compare(.SharedScale))
+    assert a.compare.shared_scale
+    let (_, h_sh_l) = a.pane_map_size(.Left)
+    let (_, h_sh_r) = a.pane_map_size(.Right)
+    assert (h_sh_r - h_sh_l * 0.25).abs() < 0.5
+    assert (a.pane_scale_ratio(.Right) - 0.25).abs() < 0.001
+    assert a.pane_scale_ratio(.Left) == 1.0
+}
+
+test "transfer validation blocks unsafe sources, loops, collisions, empty destinations and low space" {
+    let d = make_disk_tree("/mnt/a", "foo", "data.bin", 5_000_000)
+    let ample = Space { total: 100_000_000, free: 50_000_000 }
+
+    // Same path & parent-into-child loop refused, sibling prefix allowed!
+    assert is_same_or_inside("/mnt/a/foo", "/mnt/a/foo")
+    assert is_same_or_inside("/mnt/a/foo/nested", "/mnt/a/foo")
+    assert !is_same_or_inside("/mnt/a/foobar", "/mnt/a/foo")
+
+    let same_dir = validate_transfer(d, 1, .Left, .SafeMove, "/mnt/a", ample, false, true)
+    assert !same_dir.blocker.is_empty() && same_dir.blocker.contains("same")
+
+    let self_dir = validate_transfer(d, 1, .Left, .SafeMove, "/mnt/a/foo", ample, false, true)
+    assert !self_dir.blocker.is_empty()
+
+    let loop_dir = validate_transfer(d, 1, .Left, .SafeMove, "/mnt/a/foo/child/sub", ample, false, true)
+    assert !loop_dir.blocker.is_empty() && loop_dir.blocker.contains("itself")
+
+    let sibling_ok = validate_transfer(d, 1, .Left, .SafeMove, "/mnt/a/foobar", ample, false, true)
+    assert sibling_ok.blocker.is_empty() && sibling_ok.target_path == "/mnt/a/foobar/foo"
+
+    // Target collision refused.
+    let exists = validate_transfer(d, 1, .Left, .Copy, "/mnt/b", ample, true, true)
+    assert !exists.blocker.is_empty() && exists.blocker.contains("already exists")
+
+    // Empty / unmounted destination refused.
+    let empty_dst = validate_transfer(d, 1, .Left, .SafeMove, "", ample, false, true)
+    assert !empty_dst.blocker.is_empty()
+
+    // Non-writable destination refused.
+    let ro_dst = validate_transfer(d, 1, .Left, .Copy, "/mnt/b", ample, false, false)
+    assert !ro_dst.blocker.is_empty() && ro_dst.blocker.contains("writable")
+
+    // Insufficient destination free space refused; tight headroom warns.
+    let full = validate_transfer(d, 1, .Left, .SafeMove, "/mnt/b", Space { total: 10_000_000, free: 4_000_000 }, false, true)
+    assert !full.blocker.is_empty() && full.blocker.contains("free space")
+    let tight = validate_transfer(d, 1, .Left, .SafeMove, "/mnt/b", Space { total: 10_000_000, free: 5_200_000 }, false, true)
+    assert tight.blocker.is_empty() && !tight.warning.is_empty()
+    let unknown = validate_transfer(d, 1, .Left, .SafeMove, "/mnt/b", Space {}, false, true)
+    assert unknown.blocker.is_empty() && unknown.warning.is_empty()
+
+    // Package-managed / review-only sources refused (node role, inspect_only, /nix/store, flatpak, Trash).
+    let nix_disk = make_disk_tree("/nix/store", "abc-pkg", "lib.so", 5_000_000)
+    let nix_plan = validate_transfer(nix_disk, 1, .Left, .Copy, "/mnt/b", ample, false, true)
+    assert !nix_plan.blocker.is_empty() && nix_plan.blocker.contains("Package-managed")
+
+    let managed_disk = make_disk_tree("/mnt/a", "pkgcache", "blob", 5_000_000)
+    managed_disk.nodes[1].contains_managed = true
+    let managed_plan = validate_transfer(managed_disk, 1, .Left, .SafeMove, "/mnt/b", ample, false, true)
+    assert !managed_plan.blocker.is_empty()
+
+    let dst_managed = validate_transfer(d, 1, .Left, .Copy, "/nix/store", ample, false, true)
+    assert !dst_managed.blocker.is_empty()
+
+    // Incomplete source refuses SafeMove but allows Copy.
+    let inc_disk = make_disk_tree("/mnt/a", "partial", "f.bin", 5_000_000)
+    inc_disk.nodes[1].incomplete = true
+    assert !validate_transfer(inc_disk, 1, .Left, .SafeMove, "/mnt/b", ample, false, true).blocker.is_empty()
+    assert validate_transfer(inc_disk, 1, .Left, .Copy, "/mnt/b", ample, false, true).blocker.is_empty()
+}
+
+test "transfer confirmation flow never starts silently and requires clean preflight" {
+    let a = App {
+        place: "/mnt/a", disk: make_disk_tree("/mnt/a", "work", "file.bin", 5_000_000)
+        space: Space { total: 100_000_000, free: 50_000_000 }
+    }
+    a.compare.right.disk = make_disk_tree("/mnt/b", "existing", "old.bin", 1_000_000)
+    a.compare.right.place = "/mnt/b"
+    a.compare.right.space = Space { total: 100_000_000, free: 50_000_000 }
+    a.resize(1440.0, 900.0)
+    a.act(.Compare(.Toggle))
+    a.act(.Compare(.PickNode { side: .Left, node: 1 }))
+
+    // Proposing opens the confirmation sheet and queues only preflight, never StartTransfer!
+    a.act(.Compare(.ProposeTransfer { from: .Left, mode: .SafeMove }))
+    assert a.compare.draft is .Some(plan) && plan.checking && plan.mode == .SafeMove && plan.target_path == "/mnt/b/work"
+    assert a.jobs.len() == 1 && a.jobs[0] is .PreflightTransfer { .. }
+    let check_id = if a.jobs[0] is .PreflightTransfer { id, .. } { id } else { 0u64 }
+    a.jobs.clear()
+
+    // Confirm while preflight is still running is refused.
+    a.act(.Compare(.ConfirmTransfer))
+    assert a.jobs.is_empty() && a.compare.transfer.is_none()
+
+    // If preflight reports a target collision, Confirm is still refused.
+    a.take(.TransferChecked { id: check_id, target_exists: true, dst_writable: true, dst_space: Space { total: 100_000_000, free: 50_000_000 } })
+    a.act(.Compare(.ConfirmTransfer))
+    assert a.jobs.is_empty() && a.compare.draft is .Some(blocked) && !blocked.blocker.is_empty()
+
+    // Re-propose when clear, toggle to Copy, confirm, and receive progress + completion.
+    a.act(.Compare(.CancelDraft))
+    assert a.compare.draft.is_none()
+    a.act(.Compare(.ProposeTransfer { from: .Left, mode: .SafeMove }))
+    let cid2 = if a.jobs[0] is .PreflightTransfer { id, .. } { id } else { 0u64 }
+    a.jobs.clear()
+    a.take(.TransferChecked { id: cid2, target_exists: false, dst_writable: true, dst_space: Space { total: 100_000_000, free: 50_000_000 } })
+    a.act(.Compare(.SetTransferMode(.Copy)))
+    a.act(.Compare(.ConfirmTransfer))
+    assert a.compare.draft.is_none() && a.compare.transfer_active()
+    assert a.jobs.len() == 1 && a.jobs[0] is .StartTransfer(spec) && spec.mode == .Copy
+    let tx_id = if a.jobs[0] is .StartTransfer(s) { s.id } else { 0u64 }
+    a.jobs.clear()
+
+    a.take(.TransferProgress(TransferProgress { id: tx_id, bytes_done: 2_500_000, bytes_total: 5_000_000, percent: 50, current_item: "work" }))
+    assert a.compare.transfer is .Some(tx) && tx.percent == 50 && tx.bytes_done == 2_500_000
+
+    a.take(.TransferFinished { id: tx_id, outcome: TransferOutcome { ok: true, cancelled: false, bytes_done: 5_000_000, message: "Copied 5 MB" } })
+    assert !a.compare.transfer_active() && a.compare.transfer is .Some(done) && done.state == .Done && done.percent == 100
+    // Completion triggers refresh of both panes (.Scan and .ScanRight).
+    let saw_left = false
+    let saw_right = false
+    for j in a.jobs {
+        if j is .Scan { saw_left = true }
+        if j is .ScanRight { .. } { saw_right = true }
+    }
+    assert saw_left && saw_right
+}
+
+test "rsync --info=progress2 parser extracts bytes, percentage and item counts" {
+    let p1 = parse_rsync_progress("  1,234,567  42%   12.34MB/s    0:00:08 (xfr#17, to-chk=42/100)")
+    assert p1 is .Some(v) && v.bytes == 1_234_567 && v.percent == 42 && v.done_files == 58 && v.total_files == 100
+
+    let p2 = parse_rsync_progress("      987654321 100%   84.10MB/s    0:00:11 (xfr#10, to-chk=0/10)")
+    assert p2 is .Some(v) && v.bytes == 987_654_321 && v.percent == 100 && v.done_files == 10 && v.total_files == 10
+
+    let p3 = parse_rsync_progress("   45,000  15%    2.10MB/s    0:00:02 (xfr#3, ir-chk=1050/1200)")
+    assert p3 is .Some(v) && v.bytes == 45_000 && v.percent == 15 && v.done_files == 150 && v.total_files == 1200
+
+    let p4 = parse_rsync_progress("   1.50M   75%    5.00MB/s    0:00:01")
+    assert p4 is .Some(v) && v.bytes == 1_500_000 && v.percent == 75 && v.total_files == 0
+
+    assert parse_rsync_progress("").is_none()
+    assert parse_rsync_progress("   ").is_none()
+    assert parse_rsync_progress("sending incremental file list").is_none()
+    assert parse_rsync_progress("folder/file.txt").is_none()
+    assert parse_rsync_progress("abc 50% 1MB/s 0:00:00").is_none()
+}
+
+test "real filesystem Copy and Safe Move transfer trees byte-for-byte, block collisions, and preserve/remove source correctly" {
+    provide { std.sys.Host, std.os.Libc, Volume } {
+        let tmp = std.r#test.TempDir.with_prefix("leech-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let src_parent = "$root/vol_a"
+        let dst_copy = "$root/vol_b"
+        let dst_move = "$root/vol_c"
+        let dst_native = "$root/vol_d"
+        let src_tree = "$src_parent/payload"
+        std.sys.Fs.make_dir_all("$src_tree/sub/nested")?
+        std.sys.Fs.make_dir_all("$src_tree/empty_dir")?
+        std.sys.Fs.make_dir_all(dst_copy)?
+        std.sys.Fs.make_dir_all(dst_move)?
+        std.sys.Fs.make_dir_all(dst_native)?
+
+        let alpha: Vec<u8> = [0x4c, 0x65, 0x65, 0x63, 0x68, 0x00, 0xFF, 0x42]
+        let beta = Vec.filled<u8>(65_536, 0x5A)
+        std.sys.Fs.write("$src_tree/alpha.bin", alpha)?
+        std.sys.Fs.write("$src_tree/sub/nested/beta.bin", beta)?
+        std.sys.Fs.symlink("../alpha.bin", "$src_tree/sub/link_alpha")?
+
+        let cancel = std.sync.Atomic.new(false)
+        let closing = std.sync.Atomic.new(false)
+        let ch: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+        defer (move ch).release()
+
+        // 1. Copy preserves source and matches byte-for-byte at destination.
+        let copy_spec = TransferSpec {
+            id: 1, from: .Left, mode: .Copy
+            src_path: src_tree.clone(), src_name: "payload", src_is_dir: true, src_bytes: 65_544
+            dst_dir: dst_copy.clone(), target_path: "$dst_copy/payload"
+        }
+        let copy_res = execute_transfer(copy_spec, cancel, closing, ch)
+        assert copy_res.ok && !copy_res.cancelled
+        assert path_exists_nofollow(src_tree)
+        assert path_exists_nofollow("$dst_copy/payload/empty_dir")
+        assert std.sys.Fs.read("$dst_copy/payload/alpha.bin")? == alpha
+        assert std.sys.Fs.read("$dst_copy/payload/sub/nested/beta.bin")? == beta
+        assert std.sys.Fs.read_link("$dst_copy/payload/sub/link_alpha")? == "../alpha.bin"
+
+        // 2. Repeating Copy into the same destination refuses collision (no silent overwrite!).
+        let dup_spec = TransferSpec {
+            id: 2, from: .Left, mode: .Copy
+            src_path: src_tree.clone(), src_name: "payload", src_is_dir: true, src_bytes: 65_544
+            dst_dir: dst_copy.clone(), target_path: "$dst_copy/payload"
+        }
+        let dup_res = execute_transfer(dup_spec, cancel, closing, ch)
+        assert !dup_res.ok && !dup_res.cancelled && dup_res.message.contains("already exists")
+
+        // 3. Pure-Blood fallback copy + verifier also reproduces tree byte-for-byte.
+        let native_spec = TransferSpec {
+            id: 3, from: .Left, mode: .Copy
+            src_path: src_tree.clone(), src_name: "payload", src_is_dir: true, src_bytes: 65_544
+            dst_dir: dst_native.clone(), target_path: "$dst_native/payload"
+        }
+        let (nok, ncan, nbytes, _) = copy_tree_native(native_spec, cancel, closing, ch)
+        assert nok && !ncan && nbytes == 65_544
+        assert verify_transfer_target(src_tree, "$dst_native/payload", true)
+        assert std.sys.Fs.read("$dst_native/payload/alpha.bin")? == alpha
+        assert std.sys.Fs.read("$dst_native/payload/sub/nested/beta.bin")? == beta
+        assert std.sys.Fs.read_link("$dst_native/payload/sub/link_alpha")? == "../alpha.bin"
+
+        // 4. Cancelled Safe Move leaves source completely untouched.
+        let cancelled_flag = std.sync.Atomic.new(true)
+        let cancel_spec = TransferSpec {
+            id: 4, from: .Left, mode: .SafeMove
+            src_path: src_tree.clone(), src_name: "payload", src_is_dir: true, src_bytes: 65_544
+            dst_dir: dst_move.clone(), target_path: "$dst_move/payload"
+        }
+        let cancel_res = execute_transfer(cancel_spec, cancelled_flag, closing, ch)
+        assert !cancel_res.ok && cancel_res.cancelled
+        assert path_exists_nofollow(src_tree) && !path_exists_nofollow("$dst_move/payload")
+
+        // 5. Safe Move copies, verifies, and removes source ONLY after verification passes.
+        let move_spec = TransferSpec {
+            id: 5, from: .Left, mode: .SafeMove
+            src_path: src_tree.clone(), src_name: "payload", src_is_dir: true, src_bytes: 65_544
+            dst_dir: dst_move.clone(), target_path: "$dst_move/payload"
+        }
+        let move_res = execute_transfer(move_spec, cancel, closing, ch)
+        assert move_res.ok && !move_res.cancelled
+        assert !path_exists_nofollow(src_tree)
+        assert path_exists_nofollow("$dst_move/payload/empty_dir")
+        assert std.sys.Fs.read("$dst_move/payload/alpha.bin")? == alpha
+        assert std.sys.Fs.read("$dst_move/payload/sub/nested/beta.bin")? == beta
+        assert std.sys.Fs.read_link("$dst_move/payload/sub/link_alpha")? == "../alpha.bin"
+    }
+}
+
+test "split view, transfusion strip and confirmation sheet render cleanly at full and minimum sizes" {
+    let a = App {
+        place: "/vol_a", home: "/home/me"
+        disk: make_disk_tree("/vol_a", "media", "film.mkv", 40_000_000)
+        space: Space { total: 100_000_000_000, free: 45_000_000_000 }
+    }
+    a.compare.right.disk = make_disk_tree("/vol_b", "backup", "snap.bin", 15_000_000)
+    a.compare.right.place = "/vol_b"
+    a.compare.right.space = Space { total: 200_000_000_000, free: 140_000_000_000 }
+    for dims in [(1440.0f32, 900.0f32), (900.0f32, 640.0f32)] {
+        a.resize(dims.0, dims.1)
+        let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+        let sh = ui.Window.headless(.Dark)
+        a.act(.Compare(.Toggle))
+        assert a.compare.open
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        a.act(.Compare(.SharedScale))
+        scene.invalidate()
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        a.act(.Compare(.PickNode { side: .Left, node: 1 }))
+        a.act(.Compare(.ProposeTransfer { from: .Left, mode: .SafeMove }))
+        scene.invalidate()
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        a.act(.Compare(.CancelDraft))
+        a.compare.transfer = .Some(TransferRun {
+            id: 99, from: .Left, mode: .SafeMove, src_path: "/vol_a/media", src_name: "media"
+            target_path: "/vol_b/media", bytes_done: 20_000_000, bytes_total: 40_000_000
+            percent: 50, current_item: "film.mkv", state: .Running
+        })
+        assert a.advance(0.016)
+        scene.invalidate()
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        a.compare.transfer = .None
+        a.act(.Compare(.Close))
+        assert !a.compare.open
+    }
+}

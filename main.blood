@@ -25,14 +25,30 @@ pub fn main() -> u8 {
         defer (move jobs).release()
         let results: std.sync.Channel<Done> = std.sync.Channel.unbounded()
         defer (move results).release()
+        let right_scans: std.sync.Channel<RightScanReq> = std.sync.Channel.unbounded()
+        defer (move right_scans).release()
+        let right_batches: std.sync.Channel<RightScanMsg> = std.sync.Channel.unbounded()
+        defer (move right_batches).release()
+        let tx_jobs: std.sync.Channel<TransferSpec> = std.sync.Channel.unbounded()
+        defer (move tx_jobs).release()
         let closing = std.sync.Atomic.new(false)
+        let right_cancel = std.sync.Atomic.new(0u64)
+        let tx_cancel = std.sync.Atomic.new(false)
+        let linux_roots: Vec<str> = if std.os.linux() { linux_extra_roots() } else { [] }
         let code: u8 = 0
         scope {
             let worker = fork { work_off(jobs, results, closing) }
-            code = window(move app, jobs, results)
+            let right_worker = fork { scan_right_off(right_scans, right_batches, right_cancel, closing, linux_roots) }
+            let mover = fork { transfer_off(tx_jobs, results, tx_cancel, closing) }
+            code = window(move app, jobs, results, right_scans, right_batches, right_cancel, tx_jobs, tx_cancel)
             closing.store(true, .Release)
+            tx_cancel.store(true, .Release)
             jobs.close()
+            right_scans.close()
+            tx_jobs.close()
             worker.join_ok()
+            right_worker.join_ok()
+            mover.join_ok()
         }
         code
     }
@@ -101,22 +117,100 @@ fn same_folder(path: str, identity: FolderId) -> bool needs { std.os.Libc } {
         modified.sec == identity.seconds.to_i64() && modified.nsec == identity.nanos.to_i64()
 }
 
+priv struct RightScanReq { gen: u64, root: str }
+priv enum RightScanMsg { Batch { gen: u64, batch: Batch }, Finished { gen: u64 } }
+
+/// Runs secondary-pane scans off the window thread without interrupting the primary scan.
+fn scan_right_off(
+    requests: std.sync.Channel<RightScanReq>,
+    batches: std.sync.Channel<RightScanMsg>,
+    cancel_gen: std.sync.Atomic<u64>,
+    closing: std.sync.Atomic<bool>,
+    linux_roots: Vec<str>,
+) needs { std.tasks.Tasks, std.os.Libc, Folder } {
+    loop {
+        let req = try { requests.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if closing.load(.Acquire) || cancel_gen.load(.Acquire) > req.gen { continue() }
+        let scan = Scan.new()
+        scan.linux_roots = linux_roots.clone()
+        defer (move scan).close()
+        let root = real_root(req.root)
+        let aborted = false
+        scope {
+            let reader = fork { scan.run(root) }
+            loop {
+                if closing.load(.Acquire) || cancel_gen.load(.Acquire) > req.gen {
+                    aborted = true
+                    scan.cancel()
+                    break
+                }
+                match scan.next() {
+                    .Some(batch) => {
+                        if closing.load(.Acquire) || cancel_gen.load(.Acquire) > req.gen {
+                            aborted = true
+                            scan.cancel()
+                            break
+                        }
+                        let _ = batches.try_send(.Batch { gen: req.gen, batch: move batch })
+                    }
+                    .None => break
+                }
+                continue()
+            }
+            reader.join_ok()
+        }
+        if !aborted && !closing.load(.Acquire) && cancel_gen.load(.Acquire) <= req.gen {
+            let _ = batches.try_send(.Finished { gen: req.gen })
+        }
+        continue()
+    }
+}
+
+/// Runs safe folder transfers off the window thread with live progress and cancellation.
+fn transfer_off(
+    requests: std.sync.Channel<TransferSpec>,
+    results: std.sync.Channel<Done>,
+    cancel: std.sync.Atomic<bool>,
+    closing: std.sync.Atomic<bool>,
+) needs { std.sys.Process, std.sys.Fs } {
+    loop {
+        let spec = try { requests.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let id = spec.id
+        let outcome = execute_transfer(spec, cancel, closing, results)
+        let _ = results.try_send(.TransferFinished { id, outcome: move outcome })
+        continue()
+    }
+}
+
 /// Runs the slow desktop tools away from the window's thread.
 fn work_off(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>, closing: std.sync.Atomic<bool>) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, Volume } {
     loop {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
         match move job {
-            .Scan => {}
+            .Scan | .ScanRight { .. } | .CancelRightScan { .. } | .StartTransfer(_) | .CancelTransfer => {}
             .Simulate { ids, why } => { let _ = results.try_send(.Simulation(nix_report(closing, true, ids, why))) }
             .InspectNix => { let _ = results.try_send(.NixReport(nix_report(closing, false, [], ""))) }
             .ListVolumes => { let _ = results.try_send(.Volumes(linux_mounts())) }
+            .ListVolumesRight => { let _ = results.try_send(.VolumesRight(linux_mounts())) }
             .Browse { path } => {
                 let result = choose_linux_folder(path, closing)
                 let _ = results.try_send(.Navigated(move result))
             }
+            .BrowseRight { path } => {
+                let result = choose_linux_folder(path, closing)
+                let _ = results.try_send(.NavigatedRight(move result))
+            }
             .Navigate { path, mount } => {
                 let result = linux_location(path, mount)
                 let _ = results.try_send(.Navigated(move result))
+            }
+            .NavigateRight { path, mount } => {
+                let result = linux_location(path, mount)
+                let _ = results.try_send(.NavigatedRight(move result))
+            }
+            .PreflightTransfer { id, dst_dir, target_path } => {
+                let (target_exists, dst_writable, dst_space) = preflight_transfer_fs(dst_dir, target_path)
+                let _ = results.try_send(.TransferChecked { id, target_exists, dst_writable, dst_space })
             }
             .Check { node, path, online } => {
                 let review = review_tree(usual_path(path), online)
@@ -190,7 +284,16 @@ fn time_scan(root: str, now: u32) -> u8 needs { std.sys.Env, std.tasks.Tasks, st
 }
 
 /// Shows the window and keeps reading the disk until the user closes it.
-fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> u8 needs { std.sys.Env, std.sys.Fs, ui.WindowHost, Skin, std.tasks.Tasks, std.os.Libc, Folder } {
+fn window(
+    move app: App,
+    jobs: std.sync.Channel<Job>,
+    results: std.sync.Channel<Done>,
+    right_scans: std.sync.Channel<RightScanReq>,
+    right_batches: std.sync.Channel<RightScanMsg>,
+    right_cancel: std.sync.Atomic<u64>,
+    tx_jobs: std.sync.Channel<TransferSpec>,
+    tx_cancel: std.sync.Atomic<bool>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, ui.WindowHost, Skin, std.tasks.Tasks, std.os.Libc, Folder } {
     let (w, h) = (1440.0f32, 900.0f32)
     let sh = ui.Window.open(w, h, "Leech", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 900.0, min_h_pt: 640.0 })
     if !sh.is_open() { return 2 }
@@ -202,30 +305,57 @@ fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<
     let scene = ui.Scene.open<Msg>(2048, w, h)
     app.act(.Rescan)
     let more = true
-    while more { more = session(mut app, mut sh, mut scene, jobs, results) }
+    while more { more = session(mut app, mut sh, mut scene, jobs, results, right_scans, right_batches, right_cancel, tx_jobs, tx_cancel) }
     0
 }
 
 /// One scan and the time until the next one. True when the user asks for another.
-fn session(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> bool needs { std.sys.Env, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, std.os.Libc, Folder } {
+fn session(
+    mut app: App,
+    mut sh: ui.Window,
+    mut scene: ui.Scene<Msg>,
+    jobs: std.sync.Channel<Job>,
+    results: std.sync.Channel<Done>,
+    right_scans: std.sync.Channel<RightScanReq>,
+    right_batches: std.sync.Channel<RightScanMsg>,
+    right_cancel: std.sync.Atomic<u64>,
+    tx_jobs: std.sync.Channel<TransferSpec>,
+    tx_cancel: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Env, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, std.os.Libc, Folder } {
     let scan = Scan.new()
     scan.linux_environment()
     defer (move scan).close()
     let root = app.disk.root.clone()
     let again = false
-    app.jobs = []
+    let pending = std.mem.replace(mut app.jobs, [])
+    for j in move pending {
+        if !(j is .Scan) { app.jobs.push(move j) }
+    }
     scope {
         let reader = fork { scan.run(root) }
-        again = turn(mut app, mut sh, mut scene, scan, jobs, results)
+        again = turn(mut app, mut sh, mut scene, scan, jobs, results, right_scans, right_batches, right_cancel, tx_jobs, tx_cancel)
         scan.cancel()
         reader.join_ok()
     }
     again
 }
 
-fn turn(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, scan: Scan, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>) -> bool needs { std.sys.Fs, ui.WindowHost } {
+fn turn(
+    mut app: App,
+    mut sh: ui.Window,
+    mut scene: ui.Scene<Msg>,
+    scan: Scan,
+    jobs: std.sync.Channel<Job>,
+    results: std.sync.Channel<Done>,
+    right_scans: std.sync.Channel<RightScanReq>,
+    right_batches: std.sync.Channel<RightScanMsg>,
+    right_cancel: std.sync.Atomic<u64>,
+    tx_jobs: std.sync.Channel<TransferSpec>,
+    tx_cancel: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Fs, ui.WindowHost } {
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let started = std.perf.now_ns()
+    let right_started = started
     let last = started
     let moving = true
     loop {
@@ -237,12 +367,53 @@ fn turn(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, scan: Scan, j
         }
         while results.try_recv() is .Ok(done) { app.take(move done); scene.invalidate() }
         let again = false
-        for j in std.mem.replace(mut app.jobs, []) { if j is .Scan { again = true } else { let _ = jobs.try_send(j.clone()) } }
+        let pending = std.mem.replace(mut app.jobs, [])
+        for j in move pending {
+            match move j {
+                .Scan => { again = true }
+                .ScanRight { gen, root } => {
+                    right_cancel.store(gen, .Release)
+                    right_started = std.perf.now_ns()
+                    let _ = right_scans.try_send(RightScanReq { gen, root: move root })
+                }
+                .CancelRightScan { gen } => { right_cancel.store(gen, .Release) }
+                .StartTransfer(spec) => {
+                    tx_cancel.store(false, .Release)
+                    let _ = tx_jobs.try_send(move spec)
+                }
+                .CancelTransfer => { tx_cancel.store(true, .Release) }
+                other => { let _ = jobs.try_send(move other) }
+            }
+        }
         if again { return true }
         // Merges for at most a third of a frame, so the map stays smooth while the disk pours in.
         if app.reading {
             app.grew(scan.merge_into(mut app.disk, 5_000_000))
             app.took = ((std.perf.now_ns() - started).to_f64() / 1.0e9).to_f32()
+        }
+        if app.compare.right.reading {
+            let budget_start = std.perf.now_ns()
+            let finished = false
+            loop {
+                match right_batches.try_recv() {
+                    .Ok(.Batch { gen, batch }) => {
+                        if gen == app.compare.right_gen {
+                            app.compare.right.disk.merge(move batch)
+                            app.compare_right_grew(true)
+                        }
+                    }
+                    .Ok(.Finished { gen }) => {
+                        if gen == app.compare.right_gen { finished = true; break }
+                    }
+                    .Err(_) => break
+                }
+                if std.perf.now_ns() - budget_start > 5_000_000 { break }
+                continue()
+            }
+            if finished { app.compare_right_grew(false); scene.invalidate() }
+            app.compare.right.took = ((std.perf.now_ns() - right_started).to_f64() / 1.0e9).to_f32()
+        } else {
+            while right_batches.try_recv() is .Ok(_) {}
         }
         let size = scene.vp()
         app.resize(size.w, size.h)

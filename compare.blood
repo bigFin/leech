@@ -1,0 +1,1235 @@
+/// Side-by-side dual-volume compare view and safe, resumable folder transfer ("blood transfusion").
+namespace leech
+
+pub const SPLIT_GAP: f32 = 12.0
+pub const PANE_HEAD_H: f32 = 58.0
+pub const TRANSFUSION_H: f32 = 56.0
+priv const DOUBLE_CLICK_S: f32 = 0.55
+
+@derive(Copy, Eq) pub enum Side { Left, Right }
+
+pub fn Side.other(s: Side) -> Side {
+    match s { .Left => .Right, .Right => .Left }
+}
+
+@derive(Copy, Eq) pub enum TransferMode { SafeMove, Copy }
+@derive(Copy, Eq) pub enum TransferState { Running, Done, Cancelled, Failed }
+
+@derive(Copy, Eq) pub enum CompareMsg {
+    Toggle,
+    Close,
+    SharedScale,
+    Swap,
+    SelectSide(Side),
+    Hover { side: Side, x: f32, y: f32 },
+    Leave(Side),
+    Press { side: Side, x: f32, y: f32 },
+    Go { side: Side, node: u32 },
+    Up(Side),
+    OpenPicked(Side),
+    PickNode { side: Side, node: u32 },
+    BrowseRight,
+    HomeRight,
+    VolumesRight,
+    MountRight(u64),
+    RescanRight,
+    DismissRightNav,
+    ProposeTransfer { from: Side, mode: TransferMode },
+    SetTransferMode(TransferMode),
+    ConfirmTransfer,
+    CancelDraft,
+    CancelTransfer,
+    DismissTransfer,
+}
+
+/// Secondary volume state for the right-hand pane in split mode.
+pub struct Pane {
+    place: str = ""
+    whole: bool = false
+    space: Space = Space {}
+    disk: Disk
+    reading: bool = false
+    stale: f32 = 0.0
+    took: f32 = 0.0
+    focus: u32 = 0
+    hover: Option<u32> = .None
+    mouse: Option<(f32, f32)> = .None
+    picked: Option<u32> = .None
+    cells: Vec<Cell> = []
+    past: Vec<Cell> = []
+    gate: ui.Rect = ui.Rect.zero()
+    inward: bool = true
+    zoom: f32 = 1.0
+    volumes: Option<Vec<Mount>> = .None
+    navigating: bool = false
+    nav_note: str = ""
+    last_click_node: u32 = NONE
+    last_click_time: f32 = -10.0
+}
+
+pub fn Pane.empty() -> Pane { Pane { disk: Disk.new("", 0) } }
+pub fn Pane.loaded(p: Pane) -> bool { !p.disk.root.is_empty() }
+
+/// Confirmation sheet model built before any transfer can start.
+pub struct TransferPlan {
+    id: u64 = 0
+    from: Side
+    mode: TransferMode
+    src_node: u32
+    src_path: str
+    src_name: str
+    src_is_dir: bool
+    src_bytes: u64
+    src_managed: bool = false
+    src_incomplete: bool = false
+    dst_dir: str
+    target_path: str
+    dst_space: Space = Space {}
+    checking: bool = false
+    target_exists: bool = false
+    dst_writable: bool = true
+    blocker: str = ""
+    warning: str = ""
+}
+
+/// Immutable request sent to the background transfer worker.
+pub struct TransferSpec {
+    id: u64
+    from: Side
+    mode: TransferMode
+    src_path: str
+    src_name: str
+    src_is_dir: bool
+    src_bytes: u64
+    dst_dir: str
+    target_path: str
+}
+
+/// Live progress update streamed back to the window thread.
+pub struct TransferProgress {
+    id: u64
+    bytes_done: u64
+    bytes_total: u64
+    percent: u8
+    current_item: str
+}
+
+/// Result returned when a transfer completes, fails, or is cancelled.
+pub struct TransferOutcome {
+    ok: bool
+    cancelled: bool
+    bytes_done: u64
+    message: str
+}
+
+/// Active or recently completed transfusion displayed in the strip above the panes.
+pub struct TransferRun {
+    id: u64
+    from: Side
+    mode: TransferMode
+    src_path: str
+    src_name: str
+    target_path: str
+    bytes_done: u64 = 0
+    bytes_total: u64 = 0
+    percent: u8 = 0
+    current_item: str = ""
+    state: TransferState = .Running
+    cancelling: bool = false
+    summary: str = ""
+}
+
+/// Split-view and transfer coordinator owned by `App`. Disabled by default.
+pub struct Compare {
+    open: bool = false
+    shared_scale: bool = false
+    active: Side = .Left
+    right: Pane = Pane.empty()
+    right_gen: u64 = 0
+    left_click_node: u32 = NONE
+    left_click_time: f32 = -10.0
+    draft: Option<TransferPlan> = .None
+    transfer: Option<TransferRun> = .None
+    next_tx_id: u64 = 1
+    pulse: f32 = 0.0
+}
+
+pub fn Compare.transfer_active(c: Compare) -> bool {
+    if c.transfer is .Some(tx) { tx.state == .Running } else { false }
+}
+
+/// Available map area for each pane in split mode (before shared-scale shrinking).
+pub fn App.split_pane_size(a: App) -> (f32, f32) {
+    let (mw, mh) = a.map_size()
+    let strip: f32 = if a.compare.transfer.is_some() { TRANSFUSION_H + 8.0 } else { 0.0 }
+    let pw = std.num.max((mw - SPLIT_GAP) * 0.5, 100.0)
+    let ph = std.num.max(mh - PANE_HEAD_H - strip, 80.0)
+    (pw, ph)
+}
+
+/// Proportional treemap dimensions when Shared Scale is enabled.
+/// Area scales directly with `mine / other` so 1 byte occupies the same screen area in both panes.
+pub fn shared_pane_size(pw: f32, ph: f32, mine: u64, other: u64, shared: bool) -> (f32, f32) {
+    if !shared || mine == 0 || other == 0 || mine >= other { return (pw, ph) }
+    let ratio = std.num.clamp(mine.to_f64() / other.to_f64(), 0.0, 1.0)
+    let min_h = std.num.min(ph, 28.0)
+    (pw, std.num.max((ph.to_f64() * ratio).to_f32(), min_h))
+}
+
+/// Effective map size for either pane. When split is closed, Left matches `App.map_size()`.
+pub fn App.pane_map_size(a: App, side: Side) -> (f32, f32) {
+    if !a.compare.open { return a.map_size() }
+    let (pw, ph) = a.split_pane_size()
+    let left_bytes = if a.matches_only { a.disk.bloat(a.focus) } else { a.disk.bytes(a.focus) }
+    let right_bytes = if !a.compare.right.loaded() { 0u64 } else if a.matches_only { a.compare.right.disk.bloat(a.compare.right.focus) } else { a.compare.right.disk.bytes(a.compare.right.focus) }
+    match side {
+        .Left => shared_pane_size(pw, ph, left_bytes, right_bytes, a.compare.shared_scale)
+        .Right => shared_pane_size(pw, ph, right_bytes, left_bytes, a.compare.shared_scale)
+    }
+}
+
+pub fn App.pane_scale_ratio(a: App, side: Side) -> f64 {
+    if !a.compare.open || !a.compare.shared_scale || !a.compare.right.loaded() { return 1.0 }
+    let left_bytes = if a.matches_only { a.disk.bloat(a.focus) } else { a.disk.bytes(a.focus) }
+    let right_bytes = if a.matches_only { a.compare.right.disk.bloat(a.compare.right.focus) } else { a.compare.right.disk.bytes(a.compare.right.focus) }
+    let mine = if side == .Left { left_bytes } else { right_bytes }
+    let other = if side == .Left { right_bytes } else { left_bytes }
+    if mine == 0 || other == 0 || mine >= other { 1.0 } else { mine.to_f64() / other.to_f64() }
+}
+
+/// Rebuilds the right pane's treemap cells, preserving liquid state across layout updates.
+pub fn App.compare_layout_right(mut a: App) {
+    if !a.compare.open || !a.compare.right.loaded() {
+        a.compare.right.cells.clear()
+        return
+    }
+    let (w, h) = a.pane_map_size(.Right)
+    let next = cells(a.compare.right.disk, a.compare.right.focus, w, h, a.matches_only)
+    let before: std.Map<u32, u32> = std.Map.new()
+    for i in 0..a.compare.right.cells.len() {
+        if a.compare.right.cells[i].node != REST { before.insert(a.compare.right.cells[i].top, i.to_u32()) }
+    }
+    for i in 0..next.len() {
+        let c = next[i]
+        let around = frame(next, c.up, w, h, false)
+        let ix = if c.node == REST { NONE.to_u64() } else { (before.get(c.top) ?? NONE).to_u64() }
+        if ix < a.compare.right.cells.len() {
+            let old = a.compare.right.cells[ix]
+            c.now = part_of(old.at, around)
+            c.seen = old.seen
+            c.level = old.level
+            c.speed = old.speed
+            c.wave = old.wave
+            c.push = old.push
+            c.stir = old.stir
+            c.contact = old.contact
+        }
+        c.at = part_in(c.now, around)
+        next[i] = c
+    }
+    a.compare.right.cells = move next
+    a.compare_aim_right()
+}
+
+priv fn App.compare_aim_right(mut a: App) {
+    for c in mut a.compare.right.cells {
+        if c.node == REST { continue }
+        let bytes = if a.matches_only { c.bytes } else { a.compare.right.disk.bytes(c.node) }
+        c.goal = if bytes == 0 { 0.0 } else { (a.compare.right.disk.bloat(c.node).to_f64() / bytes.to_f64()).to_f32() }
+    }
+}
+
+pub fn App.compare_right_grew(mut a: App, reading: bool) {
+    if reading { a.compare.right.stale += 0.0001; return }
+    a.compare.right.reading = false
+    a.compare.right.stale = 0.0
+    a.compare.right.disk.finish()
+    a.compare.right.disk.measure(Filters {}, a.compare.right.focus)
+    a.compare_layout_right()
+    if a.compare.open && a.compare.shared_scale { a.lay_out(false) }
+}
+
+priv fn App.compare_go_right(mut a: App, node: u32) {
+    if !a.compare.right.loaded() || node == a.compare.right.focus { return }
+    let (w, h) = a.pane_map_size(.Right)
+    let full = ui.Rect.new(0.0, 0.0, w, h)
+    let old = a.compare.right.focus
+    a.compare.right.past = move a.compare.right.cells
+    a.compare.right.cells = []
+    let up = node
+    while up != old && up != 0 { up = a.compare.right.disk.parent(up) }
+    let inward = up == old
+    a.compare.right.focus = node
+    if !a.compare.right.reading { a.compare.right.disk.measure(Filters {}, node) }
+    a.compare_layout_right()
+    if a.compare.shared_scale { a.lay_out(false) }
+    for c in mut a.compare.right.cells {
+        c.at = c.rect; c.now = c.rest; c.seen = 1.0; c.level = c.goal; c.stir = 0.5
+        c.splash(0.0, if inward { 46.0 } else { -46.0 })
+    }
+    let outer: Vec<Cell> = if inward { a.compare.right.past.clone() } else { a.compare.right.cells.clone() }
+    let at = if inward { node } else { old }
+    a.compare.right.gate = ui.Rect.new(full.w * 0.35, full.h * 0.35, full.w * 0.3, full.h * 0.3)
+    let seen = false
+    while !seen && at != 0 {
+        for c in outer { if c.node == at || c.top == at { a.compare.right.gate = c.rect; seen = true } }
+        at = a.compare.right.disk.parent(at)
+    }
+    a.compare.right.inward = inward
+    a.compare.right.zoom = 0.0
+    a.compare.right.hover = .None
+    a.compare.right.picked = .None
+}
+
+priv fn pane_target(d: Disk, cs: Vec<Cell>, x: f32, y: f32) -> Option<u64> {
+    let .Some(i) = hit(cs, x, y) else { return .None }
+    let c = cs[i]
+    if c.node == REST && c.depth == 0 { return .None }
+    if c.group || c.node != REST && d.item_at(c.node) is .Some(_) { return .Some(i) }
+    let k = i
+    while cs[k].depth > 0 { k -= 1 }
+    .Some(k)
+}
+
+pub fn App.compare_start_right_scan(mut a: App, root: str, now: u32) {
+    a.compare.right_gen += 1
+    let gen = a.compare.right_gen
+    a.compare.right.disk = Disk.new(root, now)
+    a.compare.right.reading = true
+    a.compare.right.stale = 0.0
+    a.compare.right.took = 0.0
+    a.compare.right.focus = 0
+    a.compare.right.hover = .None
+    a.compare.right.mouse = .None
+    a.compare.right.picked = .None
+    a.compare.right.cells.clear()
+    a.compare.right.past.clear()
+    a.compare.right.zoom = 1.0
+    a.compare.right.volumes = .None
+    a.compare.right.nav_note = ""
+    a.compare.right.last_click_node = NONE
+    a.jobs.push(.ScanRight { gen, root: root.clone() })
+}
+
+pub fn App.compare_advance(mut a: App, dt: f32) -> bool {
+    let moving = false
+    if a.compare.transfer_active() {
+        a.compare.pulse += dt
+        if a.compare.pulse > 1000.0 { a.compare.pulse -= 1000.0 }
+        moving = true
+    }
+    if !a.compare.open { return moving }
+    if a.compare.right.reading {
+        moving = true
+        if a.compare.right.stale > 0.0 {
+            a.compare.right.stale += dt
+            if a.compare.right.stale > 0.16 && a.compare.right.zoom >= 1.0 {
+                a.compare.right.stale = 0.0
+                a.compare.right.disk.sort()
+                a.compare_layout_right()
+                if a.compare.shared_scale { a.lay_out(false) }
+            }
+        }
+    }
+    if a.compare.right.zoom < 1.0 {
+        a.compare.right.zoom = std.num.min(1.0, a.compare.right.zoom + dt / 0.55)
+        if a.compare.right.zoom >= 1.0 { a.compare.right.past.clear() }
+        moving = true
+    }
+    let ease = 1.0 - std.f32.exp(-dt * (if a.compare.right.reading { 7.0 } else { 11.0 }))
+    let (w, h) = a.pane_map_size(.Right)
+    for i in 0..a.compare.right.cells.len() {
+        let c = a.compare.right.cells[i]
+        if c.seen < 1.0 { c.seen = std.num.min(1.0, c.seen + dt * 3.0); moving = true }
+        if c.off() > 0.0006 { c.now = between(c.now, c.rest, ease); moving = true } else { c.now = c.rest }
+        c.at = part_in(c.now, frame(a.compare.right.cells, c.up, w, h, false))
+        if !c.group && c.flow(dt) { moving = true }
+        a.compare.right.cells[i] = c
+    }
+    moving
+}
+
+pub fn App.compare_take(mut a: App, move done: Done) {
+    match move done {
+        .VolumesRight(mounts) => {
+            a.compare.right.navigating = false
+            if mounts.is_empty() { a.compare.right.nav_note = "Could not read mounted volumes." }
+            else { a.compare.right.volumes = .Some(move mounts) }
+        }
+        .NavigatedRight(result) => {
+            a.compare.right.navigating = false
+            match move result {
+                .Cancelled => {}
+                .Unavailable(problem) => a.compare.right.nav_note = move problem
+                .Ready { path, space, whole, now } => {
+                    a.compare.right.place = short_place(path, a.home)
+                    a.compare.right.space = space
+                    a.compare.right.whole = whole
+                    a.compare.draft = .None
+                    a.compare_start_right_scan(path, now)
+                }
+            }
+        }
+        .TransferChecked { id, target_exists, dst_writable, dst_space } => {
+            let .Some(plan) = std.mem.replace(mut a.compare.draft, .None) else { return }
+            if plan.id != id { a.compare.draft = .Some(move plan); return }
+            plan.checking = false
+            plan.target_exists = target_exists
+            plan.dst_writable = dst_writable
+            if dst_space.total > 0 { plan.dst_space = dst_space }
+            recheck_plan(mut plan)
+            a.compare.draft = .Some(move plan)
+        }
+        .TransferProgress(p) => {
+            let .Some(tx) = std.mem.replace(mut a.compare.transfer, .None) else { return }
+            if tx.id != p.id || tx.state != .Running { a.compare.transfer = .Some(move tx); return }
+            tx.bytes_done = p.bytes_done
+            if p.bytes_total > 0 { tx.bytes_total = p.bytes_total }
+            tx.percent = p.percent
+            if !p.current_item.is_empty() { tx.current_item = move p.current_item }
+            a.compare.transfer = .Some(move tx)
+        }
+        .TransferFinished { id, outcome } => {
+            let .Some(tx) = std.mem.replace(mut a.compare.transfer, .None) else { return }
+            if tx.id != id { a.compare.transfer = .Some(move tx); return }
+            tx.cancelling = false
+            if outcome.bytes_done > tx.bytes_done { tx.bytes_done = outcome.bytes_done }
+            if outcome.ok {
+                tx.state = .Done
+                tx.percent = 100
+                tx.summary = move outcome.message
+                a.compare.transfer = .Some(move tx)
+                // Refresh both affected panes after a completed transfer.
+                if !a.busy { a.start_scan(a.disk.root.clone(), a.disk.now) }
+                if a.compare.right.loaded() {
+                    a.compare_start_right_scan(a.compare.right.disk.root.clone(), a.compare.right.disk.now)
+                }
+            } else if outcome.cancelled {
+                tx.state = .Cancelled
+                tx.summary = move outcome.message
+                a.compare.transfer = .Some(move tx)
+            } else {
+                tx.state = .Failed
+                tx.summary = move outcome.message
+                a.compare.transfer = .Some(move tx)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn App.compare_act(mut a: App, msg: CompareMsg) {
+    match msg {
+        .Toggle => {
+            if a.compare.open { a.compare_close() } else { a.compare_open() }
+        }
+        .Close => a.compare_close()
+        .SharedScale => {
+            if !a.compare.open { return }
+            a.compare.shared_scale = !a.compare.shared_scale
+            a.lay_out(false)
+            a.compare_layout_right()
+        }
+        .Swap => a.compare_swap()
+        .SelectSide(side) => {
+            if !a.compare.open { return }
+            a.compare.active = side
+        }
+        .Hover { side, x, y } => {
+            if !a.compare.open { return }
+            if side == .Left {
+                if hit(a.cells, x, y) is .Some(i) && !a.cells[i].group {
+                    let r = a.cells[i].at
+                    let force: f32 = 36.0
+                    if a.mouse is .Some(from) {
+                        let dx = x - from.0
+                        let dy = y - from.1
+                        force = std.num.min(62.0, std.f32.sqrt(dx * dx + dy * dy) * 3.2)
+                    }
+                    if force > 0.0 { a.cells[i].splash(x - r.x, force) }
+                }
+                a.mouse = .Some((x, y))
+                a.hover = if pane_target(a.disk, a.cells, x, y) is .Some(i) { .Some(a.cells[i].top) } else { .None }
+            } else {
+                if hit(a.compare.right.cells, x, y) is .Some(i) && !a.compare.right.cells[i].group {
+                    let r = a.compare.right.cells[i].at
+                    let force: f32 = 36.0
+                    if a.compare.right.mouse is .Some(from) {
+                        let dx = x - from.0
+                        let dy = y - from.1
+                        force = std.num.min(62.0, std.f32.sqrt(dx * dx + dy * dy) * 3.2)
+                    }
+                    if force > 0.0 { a.compare.right.cells[i].splash(x - r.x, force) }
+                }
+                a.compare.right.mouse = .Some((x, y))
+                a.compare.right.hover = if pane_target(a.compare.right.disk, a.compare.right.cells, x, y) is .Some(i) { .Some(a.compare.right.cells[i].top) } else { .None }
+            }
+        }
+        .Leave(side) => {
+            if side == .Left { a.hover = .None; a.mouse = .None }
+            else { a.compare.right.hover = .None; a.compare.right.mouse = .None }
+        }
+        .Press { side, x, y } => {
+            if !a.compare.open { return }
+            a.compare.active = side
+            a.armed = false
+            a.note = ""
+            if side == .Left {
+                if a.zoom < 0.55 { return }
+                let .Some(i) = pane_target(a.disk, a.cells, x, y) else { return }
+                let c = a.cells[i]
+                if c.node == REST || a.disk.bytes(c.node) == 0 { return }
+                let is_double = a.compare.left_click_node == c.node && (a.time - a.compare.left_click_time).abs() <= DOUBLE_CLICK_S
+                if is_double && a.disk.is_dir(c.node) {
+                    a.compare.left_click_node = NONE
+                    a.picked = .None
+                    a.go(c.node)
+                    if a.compare.shared_scale { a.compare_layout_right() }
+                    return
+                }
+                a.compare.left_click_node = c.node
+                a.compare.left_click_time = a.time
+                a.picked = .Some(c.node)
+                a.cells[i].splash(x - c.at.x, 150.0)
+            } else {
+                if a.compare.right.zoom < 0.55 || !a.compare.right.loaded() { return }
+                let .Some(i) = pane_target(a.compare.right.disk, a.compare.right.cells, x, y) else { return }
+                let c = a.compare.right.cells[i]
+                if c.node == REST || a.compare.right.disk.bytes(c.node) == 0 { return }
+                let is_double = a.compare.right.last_click_node == c.node && (a.time - a.compare.right.last_click_time).abs() <= DOUBLE_CLICK_S
+                if is_double && a.compare.right.disk.is_dir(c.node) {
+                    a.compare.right.last_click_node = NONE
+                    a.compare.right.picked = .None
+                    a.compare_go_right(c.node)
+                    return
+                }
+                a.compare.right.last_click_node = c.node
+                a.compare.right.last_click_time = a.time
+                a.compare.right.picked = .Some(c.node)
+                a.compare.right.cells[i].splash(x - c.at.x, 150.0)
+            }
+        }
+        .Go { side, node } => {
+            if !a.compare.open { return }
+            a.compare.active = side
+            if side == .Left {
+                a.picked = .None
+                a.go(node)
+                if a.compare.shared_scale { a.compare_layout_right() }
+            } else {
+                a.compare.right.picked = .None
+                a.compare_go_right(node)
+            }
+        }
+        .Up(side) => {
+            if !a.compare.open { return }
+            a.compare.active = side
+            if side == .Left {
+                if a.picked.is_some() { a.picked = .None; a.armed = false; return }
+                a.go(a.disk.parent(a.focus))
+                if a.compare.shared_scale { a.compare_layout_right() }
+            } else {
+                if a.compare.right.volumes.is_some() { a.compare.right.volumes = .None; return }
+                if a.compare.right.picked.is_some() { a.compare.right.picked = .None; return }
+                if a.compare.right.loaded() { a.compare_go_right(a.compare.right.disk.parent(a.compare.right.focus)) }
+            }
+        }
+        .OpenPicked(side) => {
+            if !a.compare.open { return }
+            if side == .Left {
+                if a.picked is .Some(node) && a.disk.is_dir(node) {
+                    a.picked = .None
+                    a.go(node)
+                    if a.compare.shared_scale { a.compare_layout_right() }
+                }
+            } else {
+                if a.compare.right.picked is .Some(node) && a.compare.right.disk.is_dir(node) {
+                    a.compare.right.picked = .None
+                    a.compare_go_right(node)
+                }
+            }
+        }
+        .PickNode { side, node } => {
+            if !a.compare.open { return }
+            a.compare.active = side
+            if side == .Left {
+                if !a.reading && node.to_u64() < a.disk.nodes.len() { a.picked = .Some(node); a.armed = false }
+            } else {
+                if !a.compare.right.reading && a.compare.right.loaded() && node.to_u64() < a.compare.right.disk.nodes.len() {
+                    a.compare.right.picked = .Some(node)
+                }
+            }
+        }
+        .BrowseRight | .HomeRight | .VolumesRight | .MountRight(_) | .DismissRightNav => a.compare_navigate_right(msg)
+        .RescanRight => {
+            if a.compare.right.loaded() && !a.compare.right.navigating && !a.compare.transfer_active() {
+                a.compare_start_right_scan(a.compare.right.disk.root.clone(), a.compare.right.disk.now)
+            }
+        }
+        .ProposeTransfer { from, mode } => a.compare_propose_transfer(from, mode)
+        .SetTransferMode(mode) => {
+            let .Some(plan) = std.mem.replace(mut a.compare.draft, .None) else { return }
+            plan.mode = mode
+            recheck_plan(mut plan)
+            a.compare.draft = .Some(move plan)
+        }
+        .ConfirmTransfer => a.compare_confirm_transfer()
+        .CancelDraft => { a.compare.draft = .None }
+        .CancelTransfer => {
+            let .Some(tx) = std.mem.replace(mut a.compare.transfer, .None) else { return }
+            if tx.state != .Running || tx.cancelling { a.compare.transfer = .Some(move tx); return }
+            tx.cancelling = true
+            tx.current_item = "Cancelling transfer…"
+            a.compare.transfer = .Some(move tx)
+            a.jobs.push(.CancelTransfer)
+        }
+        .DismissTransfer => {
+            if !a.compare.transfer_active() {
+                a.compare.transfer = .None
+                if a.compare.open { a.lay_out(false); a.compare_layout_right() }
+            }
+        }
+    }
+}
+
+priv fn App.compare_open(mut a: App) {
+    a.compare.open = true
+    a.compare.active = .Left
+    a.compare.draft = .None
+    a.armed = false
+    a.bulk = Bulk {}
+    a.flow.open = false
+    a.flow.replay = false
+    a.flow.spread = 0.0
+    a.flow.layers.clear()
+    a.zoom = 1.0
+    a.past.clear()
+    a.lay_out(false)
+    a.compare_layout_right()
+}
+
+priv fn App.compare_close(mut a: App) {
+    if a.compare.transfer_active() { return }
+    a.compare.open = false
+    a.compare.draft = .None
+    a.compare.right.volumes = .None
+    a.compare.right.hover = .None
+    a.compare.right.mouse = .None
+    a.compare.right.cells.clear()
+    a.compare.right.past.clear()
+    if a.compare.right.reading {
+        a.compare.right.reading = false
+        a.compare.right_gen += 1
+        a.jobs.push(.CancelRightScan { gen: a.compare.right_gen })
+    }
+    a.zoom = 1.0
+    a.past.clear()
+    a.lay_out(false)
+}
+
+priv fn App.compare_swap(mut a: App) {
+    if !a.compare.open || !a.compare.right.loaded() || a.reading || a.compare.right.reading || a.compare.transfer_active() { return }
+    a.armed = false
+    a.bulk = Bulk {}
+    a.note = ""
+    a.reviews = std.Map.new()
+    a.compare.draft = .None
+    let rp = std.mem.replace(mut a.compare.right.place, a.place.clone())
+    a.place = move rp
+    let rw = a.compare.right.whole
+    a.compare.right.whole = a.whole
+    a.whole = rw
+    let rs = a.compare.right.space
+    a.compare.right.space = a.space
+    a.space = rs
+    let rd = std.mem.replace(mut a.compare.right.disk, Disk.new("", 0))
+    let ld = std.mem.replace(mut a.disk, move rd)
+    a.compare.right.disk = move ld
+    let rf = a.compare.right.focus
+    a.compare.right.focus = a.focus
+    a.focus = rf
+    let rpick = a.compare.right.picked
+    a.compare.right.picked = a.picked
+    a.picked = rpick
+    let rtook = a.compare.right.took
+    a.compare.right.took = a.took
+    a.took = rtook
+    a.hover = .None
+    a.mouse = .None
+    a.compare.right.hover = .None
+    a.compare.right.mouse = .None
+    a.compare.right.volumes = .None
+    a.volumes = .None
+    a.zoom = 1.0
+    a.past.clear()
+    a.compare.right.zoom = 1.0
+    a.compare.right.past.clear()
+    a.compare.active = a.compare.active.other()
+    a.refilter()
+    a.compare.right.disk.measure(Filters {}, a.compare.right.focus)
+    a.lay_out(true)
+    a.compare_layout_right()
+}
+
+priv fn App.compare_navigate_right(mut a: App, msg: CompareMsg) {
+    if msg is .DismissRightNav { a.compare.right.nav_note = ""; return }
+    if msg is .VolumesRight && a.compare.right.volumes.is_some() { a.compare.right.volumes = .None; return }
+    if a.compare.right.navigating || a.compare.transfer_active() { return }
+    if !std.os.linux() {
+        a.compare.right.nav_note = "Right-pane folder switching is available on Linux."
+        return
+    }
+    match msg {
+        .BrowseRight => {
+            let start = if a.compare.right.loaded() {
+                let p = a.compare.right.disk.path(a.compare.right.focus)
+                if has_replacement(p) { a.compare.right.disk.root.clone() } else { move p }
+            } else if a.home.starts_with("/") { a.home.clone() } else { a.disk.root.clone() }
+            a.jobs.push(.BrowseRight { path: move start })
+        }
+        .HomeRight => {
+            if !a.home.starts_with("/") { a.compare.right.nav_note = "Your home folder is not set."; return }
+            a.jobs.push(.NavigateRight { path: a.home.clone(), mount: .None })
+        }
+        .VolumesRight => a.jobs.push(.ListVolumesRight)
+        .MountRight(index) => {
+            let .Some(mounts) = a.compare.right.volumes else { return }
+            if index >= mounts.len() { return }
+            a.jobs.push(.NavigateRight { path: mounts[index].path.clone(), mount: .Some(mounts[index].id) })
+        }
+        _ => return
+    }
+    a.compare.right.navigating = true
+    a.compare.right.volumes = .None
+    a.compare.right.nav_note = ""
+}
+
+/// Builds a TransferPlan and opens the confirmation sheet. Never starts moving without confirmation.
+priv fn App.compare_propose_transfer(mut a: App, from: Side, mode: TransferMode) {
+    if !a.compare.open || a.compare.transfer_active() { return }
+    if a.reading || a.compare.right.reading { return }
+    let plan = match from {
+        .Left => {
+            let .Some(node) = a.picked else { return }
+            let dst_dir = if a.compare.right.loaded() { a.compare.right.disk.path(a.compare.right.focus) } else { "" }
+            validate_transfer(a.disk, node, from, mode, dst_dir, a.compare.right.space, false, true)
+        }
+        .Right => {
+            if !a.compare.right.loaded() { return }
+            let .Some(node) = a.compare.right.picked else { return }
+            let dst_dir = a.disk.path(a.focus)
+            validate_transfer(a.compare.right.disk, node, from, mode, dst_dir, a.space, false, true)
+        }
+    }
+    let id = a.compare.next_tx_id
+    a.compare.next_tx_id += 1
+    plan.id = id
+    // Always run live filesystem preflight unless already blocked by an invariant.
+    if plan.blocker.is_empty() && !plan.dst_dir.is_empty() && !plan.target_path.is_empty() {
+        plan.checking = true
+        a.jobs.push(.PreflightTransfer { id, dst_dir: plan.dst_dir.clone(), target_path: plan.target_path.clone() })
+    }
+    a.compare.draft = .Some(move plan)
+}
+
+priv fn App.compare_confirm_transfer(mut a: App) {
+    if a.compare.transfer_active() { return }
+    let .Some(plan) = std.mem.replace(mut a.compare.draft, .None) else { return }
+    recheck_plan(mut plan)
+    if plan.checking || !plan.blocker.is_empty() {
+        a.compare.draft = .Some(move plan)
+        return
+    }
+    let id = a.compare.next_tx_id
+    a.compare.next_tx_id += 1
+    let spec = TransferSpec {
+        id, from: plan.from, mode: plan.mode
+        src_path: plan.src_path.clone(), src_name: plan.src_name.clone()
+        src_is_dir: plan.src_is_dir, src_bytes: plan.src_bytes
+        dst_dir: plan.dst_dir.clone(), target_path: plan.target_path.clone()
+    }
+    a.compare.transfer = .Some(TransferRun {
+        id, from: plan.from, mode: plan.mode
+        src_path: plan.src_path, src_name: plan.src_name, target_path: plan.target_path
+        bytes_total: plan.src_bytes, current_item: "Preparing transfer…"
+    })
+    a.lay_out(false)
+    a.compare_layout_right()
+    a.jobs.push(.StartTransfer(move spec))
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization & transfer pre-flight safety validation
+// ---------------------------------------------------------------------------
+
+pub fn clean_path(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let p = std.path.normalize(raw)
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    p
+}
+
+pub fn path_leaf(path: str) -> str {
+    let p = clean_path(path)
+    if p.is_empty() || p == "/" { return "" }
+    let parts = p.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+pub fn join_clean(dir: str, leaf: str) -> str {
+    let d = clean_path(dir)
+    if d.is_empty() || leaf.is_empty() { return "" }
+    if d == "/" { "/$leaf" } else { "$d/$leaf" }
+}
+
+/// True when `child` equals `parent` or is strictly nested inside `parent`.
+/// Does NOT falsely match sibling prefixes like `/a/foobar` vs `/a/foo`.
+pub fn is_same_or_inside(child: str, parent: str) -> bool {
+    let c = clean_path(child)
+    let p = clean_path(parent)
+    if c.is_empty() || p.is_empty() { return false }
+    if c == p { return true }
+    if p == "/" { return c.starts_with("/") }
+    c.starts_with("$p/")
+}
+
+priv fn has_replacement(p: str) -> bool {
+    for c in p.chars() { if c == 0xFFFD { return true } }
+    false
+}
+
+priv fn valid_abs_path(p: str) -> bool {
+    if p.is_empty() || has_replacement(p) { return false }
+    if std.os.target_os() == 2 { p.len() >= 3 && p.byte(1) == ':' && p.byte(2) == '/' }
+    else { p.starts_with("/") }
+}
+
+/// True when `node` or `path` belongs to a package-managed, Trash, or review-only tree.
+pub fn is_managed_source(d: Disk, node: u32, path: str) -> bool {
+    if node.to_u64() < d.nodes.len() {
+        let n = d.nodes[node.to_u64()]
+        if n.role == MANAGED_DATA || n.contains_managed { return true }
+    }
+    if d.item_at(node) is .Some(ix) {
+        let it = d.items[ix]
+        if it.inspect_only || it.kind == .Trash { return true }
+    }
+    let clean = clean_path(path)
+    if !clean.is_empty() && linux_cleanup_start(clean, []) != CLEANUP_NORMAL { return true }
+    false
+}
+
+/// Evaluates all transfer safety invariants and returns a `TransferPlan` with any blocker or warning.
+priv fn validate_transfer(
+    src_disk: Disk,
+    src_node: u32,
+    from: Side,
+    mode: TransferMode,
+    dst_dir: str,
+    dst_space: Space,
+    target_exists: bool,
+    dst_writable: bool,
+) -> TransferPlan {
+    let raw_src = if src_node.to_u64() < src_disk.nodes.len() { src_disk.path(src_node) } else { "" }
+    let src_path = clean_path(raw_src)
+    let src_name = if src_node.to_u64() < src_disk.nodes.len() { src_disk.name(src_node) } else { path_leaf(src_path) }
+    let src_is_dir = if src_node.to_u64() < src_disk.nodes.len() { src_disk.is_dir(src_node) } else { false }
+    let src_bytes = if src_node.to_u64() < src_disk.nodes.len() { src_disk.bytes(src_node) } else { 0u64 }
+    let src_managed = is_managed_source(src_disk, src_node, src_path)
+    let src_incomplete = if src_node.to_u64() < src_disk.nodes.len() { src_disk.nodes[src_node.to_u64()].incomplete } else { false }
+    let dst_clean = clean_path(dst_dir)
+    let leaf = path_leaf(src_path)
+    let target_path = join_clean(dst_clean, leaf)
+    let plan = TransferPlan {
+        from, mode, src_node, src_path, src_name, src_is_dir, src_bytes, src_managed, src_incomplete
+        dst_dir: dst_clean, target_path, dst_space, target_exists, dst_writable
+    }
+    recheck_plan(mut plan)
+    plan
+}
+
+pub fn recheck_plan(mut p: TransferPlan) {
+    p.blocker = ""
+    p.warning = ""
+    if !valid_abs_path(p.src_path) || p.src_path == "/" || path_leaf(p.src_path).is_empty() {
+        p.blocker = "Select a valid file or subfolder to transfer."
+        return
+    }
+    if !valid_abs_path(p.dst_dir) {
+        p.blocker = "Choose a mounted destination folder in the other pane first."
+        return
+    }
+    if p.src_managed {
+        p.blocker = "Package-managed or review-only folders cannot be transferred by Leech."
+        return
+    }
+    if linux_cleanup_start(p.dst_dir, []) != CLEANUP_NORMAL {
+        p.blocker = "Destination is inside a package-managed or system-protected folder."
+        return
+    }
+    if p.mode == .SafeMove && p.src_incomplete {
+        p.blocker = "Source has unreadable entries; use Copy instead of Safe Move."
+        return
+    }
+    if p.src_path == p.dst_dir || p.src_path == p.target_path {
+        p.blocker = "Source and destination refer to the same path."
+        return
+    }
+    if is_same_or_inside(p.dst_dir, p.src_path) {
+        p.blocker = "Cannot transfer a folder into itself."
+        return
+    }
+    if !p.dst_writable {
+        p.blocker = "Destination folder is missing or not writable."
+        return
+    }
+    if p.target_exists {
+        p.blocker = "Target already exists at destination. Rename or remove it first."
+        return
+    }
+    if p.dst_space.total > 0 && p.src_bytes > 0 {
+        if p.dst_space.free < p.src_bytes {
+            p.blocker = "Not enough free space (${size_text(p.dst_space.free)} free, needs ${size_text(p.src_bytes)})."
+            return
+        }
+        if p.dst_space.free < p.src_bytes + p.src_bytes / 10 {
+            p.warning = "Low destination headroom: ${size_text(p.dst_space.free)} free for ${size_text(p.src_bytes)}."
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rsync --info=progress2 output parser
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub struct RsyncProgress {
+    bytes: u64
+    percent: u8
+    done_files: u64 = 0
+    total_files: u64 = 0
+}
+
+priv fn parse_rsync_bytes(token: str) -> Option<u64> {
+    if token.is_empty() { return .None }
+    let clean = token.replace(",", "")
+    if clean.is_empty() { return .None }
+    let last = clean.byte(clean.len() - 1)
+    let mult: f64 = match last {
+        'K' | 'k' => 1_000.0
+        'M' | 'm' => 1_000_000.0
+        'G' | 'g' => 1_000_000_000.0
+        'T' | 't' => 1_000_000_000_000.0
+        _ => 0.0
+    }
+    if mult > 0.0 {
+        let num = clean[0..clean.len() - 1].clone()
+        let v = try { std.num.parse_f64(num)? } catch { std.Malformed { .. } => return .None }
+        if v < 0.0 { return .None }
+        return .Some((v * mult + 0.5).to_u64())
+    }
+    let v = try { std.num.parse_u64(clean)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+/// Parses one line/carriage-return record from `rsync --info=progress2`.
+/// Example: `  1,234,567  42%   12.34MB/s    0:00:08 (xfr#17, to-chk=42/100)`
+pub fn parse_rsync_progress(line: str) -> Option<RsyncProgress> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let parts: Vec<str> = []
+    for tok in trimmed.split(" ") {
+        if !tok.is_empty() { parts.push(tok.clone()) }
+    }
+    if parts.len() < 2 { return .None }
+    let .Some(bytes) = parse_rsync_bytes(parts[0]) else { return .None }
+    let pct_tok = parts[1]
+    if !pct_tok.ends_with("%") || pct_tok.len() < 2 { return .None }
+    let pct_raw = try { std.num.parse_u64(pct_tok[0..pct_tok.len() - 1].clone())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let percent = std.num.min(pct_raw, 100u64).to_u8()
+    let done_files: u64 = 0
+    let total_files: u64 = 0
+    for tok in parts {
+        let prefix = if tok.starts_with("to-chk=") { 7u64 } else if tok.starts_with("ir-chk=") { 7u64 } else { 0u64 }
+        if prefix == 0 { continue }
+        let body = tok[prefix..tok.len()].clone().replace(")", "")
+        let pair = body.split("/")
+        if pair.len() == 2 {
+            let rem = std.num.parse_u64(pair[0]) ?? 0
+            let tot = std.num.parse_u64(pair[1]) ?? 0
+            if tot > 0 {
+                total_files = tot
+                done_files = tot.saturating_sub(rem)
+            }
+        }
+    }
+    .Some(RsyncProgress { bytes, percent, done_files, total_files })
+}
+
+// ---------------------------------------------------------------------------
+// Live filesystem preflight, rsync + native fallback transfer, verification
+// ---------------------------------------------------------------------------
+
+pub fn path_exists_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    let stat_ok = try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
+    stat_ok || (std.sys.Fs.exists(path) ?? false)
+}
+
+pub fn preflight_transfer_fs(dst_dir: str, target_path: str) -> (bool, bool, Space) needs { std.sys.Fs, Volume } {
+    let target_exists = path_exists_nofollow(target_path)
+    let dst_writable = try {
+        let st = std.sys.Fs.stat(dst_dir)?
+        st.kind == .Dir && (st.mode == 0 || (st.mode & 0o222) != 0)
+    } catch { std.sys.IoError { .. } => false }
+    let space = if dst_writable { space_of(dst_dir) } else { Space {} }
+    (target_exists, dst_writable, space)
+}
+
+/// Verifies that `target` exists and matches `src` in structure, file kinds, and byte lengths.
+pub fn verify_transfer_target(src: str, target: str, expect_dir: bool) -> bool needs { std.sys.Fs } {
+    try {
+        let src_st = std.sys.Fs.lstat(src)?
+        let dst_st = std.sys.Fs.lstat(target)?
+        if src_st.kind != dst_st.kind { return false }
+        if expect_dir && dst_st.kind != .Dir { return false }
+        match src_st.kind {
+            .File => src_st.len == dst_st.len
+            .Symlink => (std.sys.Fs.read_link(src)?) == (std.sys.Fs.read_link(target)?)
+            .Dir => {
+                let entries = std.sys.Fs.list(src)?
+                for entry in entries {
+                    let s_child = join_clean(src, entry.name)
+                    let d_child = join_clean(target, entry.name)
+                    if !verify_transfer_target(s_child, d_child, entry.kind == .Dir) { return false }
+                }
+                true
+            }
+            .Other => false
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn emit_progress(results: std.sync.Channel<Done>, p: TransferProgress) {
+    let _ = results.try_send(.TransferProgress(p.clone()))
+}
+
+/// Runs a safe, cancellable transfer off the UI thread.
+/// Prefers `rsync -a --partial --info=progress2` on Linux/macOS and falls back to verified
+/// pure-Blood copy if `rsync` is unavailable. For `SafeMove`, only removes the source after
+/// copy exits 0 AND `verify_transfer_target` confirms the destination matches.
+pub fn execute_transfer(
+    spec: TransferSpec,
+    cancel: std.sync.Atomic<bool>,
+    closing: std.sync.Atomic<bool>,
+    results: std.sync.Channel<Done>,
+) -> TransferOutcome needs { std.sys.Process, std.sys.Fs } {
+    if cancel.load(.Acquire) || closing.load(.Acquire) {
+        return TransferOutcome { ok: false, cancelled: true, bytes_done: 0, message: "Transfer cancelled before start. Source untouched." }
+    }
+    let src_clean = clean_path(spec.src_path)
+    let dst_clean = clean_path(spec.dst_dir)
+    let target_clean = clean_path(spec.target_path)
+    if !valid_abs_path(src_clean) || !valid_abs_path(dst_clean) || !valid_abs_path(target_clean) || src_clean == "/" {
+        return TransferOutcome { ok: false, cancelled: false, bytes_done: 0, message: "Invalid transfer path." }
+    }
+    if linux_cleanup_start(src_clean, []) != CLEANUP_NORMAL || linux_cleanup_start(dst_clean, []) != CLEANUP_NORMAL {
+        return TransferOutcome { ok: false, cancelled: false, bytes_done: 0, message: "Refused transfer involving a package-managed or protected path." }
+    }
+    if src_clean == dst_clean || src_clean == target_clean || is_same_or_inside(dst_clean, src_clean) {
+        return TransferOutcome { ok: false, cancelled: false, bytes_done: 0, message: "Refused invalid destination inside or equal to source." }
+    }
+    if !path_exists_nofollow(src_clean) {
+        return TransferOutcome { ok: false, cancelled: false, bytes_done: 0, message: "Source no longer exists." }
+    }
+    let dst_is_dir = try { std.sys.Fs.stat(dst_clean)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+    if !dst_is_dir {
+        return TransferOutcome { ok: false, cancelled: false, bytes_done: 0, message: "Destination folder does not exist." }
+    }
+    if path_exists_nofollow(target_clean) {
+        return TransferOutcome { ok: false, cancelled: false, bytes_done: 0, message: "Target already exists at destination. Source untouched." }
+    }
+
+    let (copied_ok, cancelled, bytes_done, err_msg) = if std.os.target_os() != 2 {
+        let r = run_rsync_copy(spec, cancel, closing, results)
+        if r.0 == 2 {
+            // rsync binary missing or too old for --info=progress2; use pure-Blood verified fallback.
+            copy_tree_native(spec, cancel, closing, results)
+        } else {
+            (r.0 == 1, r.1, r.2, move r.3)
+        }
+    } else {
+        copy_tree_native(spec, cancel, closing, results)
+    }
+
+    if cancelled || cancel.load(.Acquire) || closing.load(.Acquire) {
+        return TransferOutcome { ok: false, cancelled: true, bytes_done, message: "Transfer cancelled. Source kept intact." }
+    }
+    if !copied_ok {
+        return TransferOutcome { ok: false, cancelled: false, bytes_done, message: if err_msg.is_empty() { "Transfer failed. Source kept intact." } else { move err_msg } }
+    }
+
+    // Verify destination exists and matches source before ever touching source!
+    emit_progress(results, TransferProgress {
+        id: spec.id, bytes_done: std.num.max(bytes_done, spec.src_bytes), bytes_total: std.num.max(bytes_done, spec.src_bytes)
+        percent: 99, current_item: "Verifying destination…"
+    })
+    if !verify_transfer_target(src_clean, target_clean, spec.src_is_dir) {
+        return TransferOutcome { ok: false, cancelled: false, bytes_done, message: "Destination verification failed. Source kept intact." }
+    }
+
+    if spec.mode == .SafeMove {
+        emit_progress(results, TransferProgress {
+            id: spec.id, bytes_done: std.num.max(bytes_done, spec.src_bytes), bytes_total: std.num.max(bytes_done, spec.src_bytes)
+            percent: 99, current_item: "Removing verified source…"
+        })
+        let removed = try {
+            if spec.src_is_dir { std.sys.Fs.remove_tree(src_clean)? } else { std.sys.Fs.remove(src_clean)? }
+            ""
+        } catch { std.sys.IoError { kind, .. } => kind.message() }
+        if !removed.is_empty() {
+            return TransferOutcome { ok: false, cancelled: false, bytes_done, message: "Copied and verified, but could not remove source: $removed" }
+        }
+    }
+
+    let final_bytes = std.num.max(bytes_done, spec.src_bytes)
+    let verb = if spec.mode == .SafeMove { "Moved" } else { "Copied" }
+    TransferOutcome {
+        ok: true, cancelled: false, bytes_done: final_bytes
+        message: "$verb ${size_text(final_bytes)} to $target_clean"
+    }
+}
+
+/// Returns `(status_code, cancelled, bytes_done, error_text)` where `status_code` is:
+/// `1` = succeeded, `0` = real rsync error, `2` = rsync unavailable / unsupported flag (trigger fallback).
+priv fn run_rsync_copy(
+    spec: TransferSpec,
+    cancel: std.sync.Atomic<bool>,
+    closing: std.sync.Atomic<bool>,
+    results: std.sync.Channel<Done>,
+) -> (u8, bool, u64, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("rsync")
+    std.sys.arg(mut cmd, "-a")
+    std.sys.arg(mut cmd, "--partial")
+    std.sys.arg(mut cmd, "--info=progress2")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, clean_path(spec.src_path))
+    let dst = clean_path(spec.dst_dir)
+    std.sys.arg(mut cmd, if dst.ends_with("/") { dst } else { "$dst/" })
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { .. } => return (2, false, 0, "") }
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let pending = std.bytes.Bytes.new()
+    let bytes_done: u64 = 0
+    let last_err = ""
+    loop {
+        if cancel.load(.Acquire) || closing.load(.Acquire) {
+            child.abort()
+            return (0, true, bytes_done, "Cancelled")
+        }
+        chunk.clear()
+        let got = try {
+            let n = child.read_stdout_within(mut chunk, 100_000_000)?
+            n.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .TimedOut || kind == .WouldBlock { -1 }
+                else { child.abort(); return (0, false, bytes_done, "rsync I/O failed: ${kind.message()}") }
+            }
+        }
+        if got == -1 { continue() }
+        if got == 0 { break }
+        let raw = chunk.view_of()
+        for i in 0..raw.len {
+            let b = raw[i]
+            if b == '\r' || b == '\n' {
+                if !pending.is_empty() {
+                    let line = std.text.from_utf8_lossy(pending.view_of())
+                    pending.clear()
+                    handle_rsync_line(spec, line, mut bytes_done, mut last_err, results)
+                }
+            } else {
+                pending.push_byte(b)
+            }
+        }
+        continue()
+    }
+    if !pending.is_empty() {
+        let line = std.text.from_utf8_lossy(pending.view_of())
+        handle_rsync_line(spec, line, mut bytes_done, mut last_err, results)
+    }
+    let out = try { child.close()? } catch { std.sys.IoError { kind, .. } => return (0, false, bytes_done, kind.message()) }
+    if out.status is .Code { code: 0 } {
+        return (1, false, std.num.max(bytes_done, spec.src_bytes), "")
+    }
+    let low = std.text.lower(last_err)
+    if out.status is .Code { code: 1 } && (low.contains("unknown option") || low.contains("--info")) {
+        return (2, false, 0, "")
+    }
+    (0, false, bytes_done, if last_err.is_empty() { "rsync failed" } else { move last_err })
+}
+
+priv fn handle_rsync_line(spec: TransferSpec, line: str, mut bytes_done: u64, mut last_err: str, results: std.sync.Channel<Done>) {
+    if parse_rsync_progress(line) is .Some(p) {
+        bytes_done = std.num.max(bytes_done, p.bytes)
+        let label = if p.total_files > 0 { "${spec.src_name}  (${p.done_files}/${p.total_files} items)" } else { spec.src_name.clone() }
+        emit_progress(results, TransferProgress {
+            id: spec.id, bytes_done, bytes_total: std.num.max(spec.src_bytes, bytes_done)
+            percent: p.percent, current_item: move label
+        })
+    } else {
+        let t = line.trim()
+        if !t.is_empty() { last_err = move t }
+    }
+}
+
+/// Pure-Blood recursive copy engine used when `rsync` is unavailable (or on Windows).
+/// Never follows symlinks and checks `cancel` between every item.
+pub fn copy_tree_native(
+    spec: TransferSpec,
+    cancel: std.sync.Atomic<bool>,
+    closing: std.sync.Atomic<bool>,
+    results: std.sync.Channel<Done>,
+) -> (bool, bool, u64, str) needs { std.sys.Fs } {
+    let bytes_done: u64 = 0
+    let (ok, cancelled, problem) = copy_entry_native(spec, clean_path(spec.src_path), clean_path(spec.target_path), cancel, closing, mut bytes_done, results)
+    (ok, cancelled, bytes_done, move problem)
+}
+
+priv fn copy_entry_native(
+    spec: TransferSpec,
+    src: str,
+    dst: str,
+    cancel: std.sync.Atomic<bool>,
+    closing: std.sync.Atomic<bool>,
+    mut bytes_done: u64,
+    results: std.sync.Channel<Done>,
+) -> (bool, bool, str) needs { std.sys.Fs } {
+    if cancel.load(.Acquire) || closing.load(.Acquire) { return (false, true, "Cancelled") }
+    let st = try { std.sys.Fs.lstat(src)? } catch { std.sys.IoError { kind, .. } => return (false, false, "Read failed: ${kind.message()}") }
+    match st.kind {
+        .File => {
+            let copied = try { std.sys.Fs.copy_file(src, dst)? } catch { std.sys.IoError { kind, .. } => return (false, false, "Copy failed: ${kind.message()}") }
+            bytes_done += copied
+            let total = std.num.max(spec.src_bytes, bytes_done)
+            let pct: u8 = if total == 0 { 100 } else { std.num.min(99u64, bytes_done * 100 / total).to_u8() }
+            emit_progress(results, TransferProgress { id: spec.id, bytes_done, bytes_total: total, percent: pct, current_item: path_leaf(src) })
+            (true, false, "")
+        }
+        .Symlink => {
+            let link_target = try { std.sys.Fs.read_link(src)? } catch { std.sys.IoError { kind, .. } => return (false, false, "Read link failed: ${kind.message()}") }
+            try { std.sys.Fs.symlink(link_target, dst)? } catch { std.sys.IoError { kind, .. } => return (false, false, "Symlink failed: ${kind.message()}") }
+            (true, false, "")
+        }
+        .Dir => {
+            try { std.sys.Fs.make_dir_all(dst)? } catch { std.sys.IoError { kind, .. } => return (false, false, "Create folder failed: ${kind.message()}") }
+            let entries = try { std.sys.Fs.list(src)? } catch { std.sys.IoError { kind, .. } => return (false, false, "List folder failed: ${kind.message()}") }
+            for entry in entries {
+                let s_child = join_clean(src, entry.name)
+                let d_child = join_clean(dst, entry.name)
+                let r = copy_entry_native(spec, s_child, d_child, cancel, closing, mut bytes_done, results)
+                if !r.0 { return r }
+            }
+            (true, false, "")
+        }
+        .Other => (false, false, "Unsupported special file at $src")
+    }
+}
