@@ -9,26 +9,46 @@ pub struct Review {
     verdict: str = "Keep · incomplete checks"
 }
 
-priv fn output(cmd: std.sys.Command) -> Option<str> needs { std.sys.Process } {
+priv fn run_output(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
     try {
         let out = std.sys.Process.run_status(cmd)?
-        if out.status is .Code { code: 0 } { .Some(out.stdout.trim()) } else { .None }
+        if out.status is .Code { code: 0 } && !out.timed_out { .Some(out) } else { .None }
     } catch { std.sys.IoError { .. } => .None }
 }
 
-priv fn git_at(path: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
-    let mac = std.os.target_os() == 1
-    let cmd = std.sys.command(if mac { "/usr/bin/env" } else if std.os.target_os() == 2 { "C:\\Program Files\\Git\\cmd\\git.exe" } else { "git" })
-    if mac {
-        // Older Apple Git rejects --no-lazy-fetch and may ignore GIT_NO_LAZY_FETCH.
-        for a in ["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "/usr/bin/git"] { std.sys.arg(mut cmd, a) }
-    } else {
+priv fn output(cmd: std.sys.Command) -> Option<str> needs { std.sys.Process } {
+    if run_output(cmd) is .Some(out) { .Some(out.stdout.trim()) } else { .None }
+}
+
+fn git_command(path: str, args: Vec<str>) -> std.sys.Command {
+    let win = std.os.target_os() == 2
+    let cmd = std.sys.command(if win { "C:\\Program Files\\Git\\cmd\\git.exe" } else { "/usr/bin/env" })
+    if win {
         std.sys.arg(mut cmd, "--no-lazy-fetch")
+    } else {
+        // Git < 2.45 (including Apple Git) rejects --no-lazy-fetch and may ignore GIT_NO_LAZY_FETCH.
+        let bin = if std.os.target_os() == 1 { "/usr/bin/git" } else { "git" }
+        for a in ["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", bin] { std.sys.arg(mut cmd, a) }
     }
     std.sys.timeout(mut cmd, 6_000_000_000)
     for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", path.clone()] { std.sys.arg(mut cmd, a) }
     for a in args { std.sys.arg(mut cmd, a) }
-    output(cmd)
+    cmd
+}
+
+priv fn git_output(path: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    run_output(git_command(path, args))
+}
+
+priv fn git_at(path: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    output(git_command(path, args))
+}
+
+priv fn has_remote(remotes: str, name: str) -> bool {
+    for line in remotes.split("\n") {
+        if line.trim() == name { return true }
+    }
+    false
 }
 
 /// Only a literal github.com origin may supply an API path.
@@ -76,19 +96,29 @@ fn review_tree(path: str, online: bool) -> Review needs { std.sys.Process, std.s
     let .Some(dir) = git_at(path, ["rev-parse", "--absolute-git-dir"]) else { return r }
     if !dir.contains("/worktrees/") || !(std.sys.Fs.exists("$dir/commondir") ?? false) { return r }
     let .Some(head) = git_at(path, ["rev-parse", "--verify", "HEAD"]) else { return r }
-    let branch = git_at(path, ["branch", "--show-current"]) ?? ""
-    r.branch = if branch == "" { "Detached HEAD" } else { branch.clone() }
+    if head == "" { return r }
+    let branch_known = false
+    let detached = false
+    if git_at(path, ["branch", "--show-current"]) is .Some(branch) {
+        branch_known = true
+        if branch == "" {
+            r.branch = "Detached HEAD"
+            detached = true
+        } else {
+            r.branch = branch.clone()
+        }
+    }
     let locked = std.sys.Fs.exists("$dir/locked") ?? true
     let in_progress = false
     for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-apply", "rebase-merge", "sequencer", "index.lock"] {
         if std.sys.Fs.exists("$dir/$marker") ?? true { in_progress = true }
     }
-    let changed = git_at(path, ["status", "--porcelain=v1", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none"])
-    if changed is .Some(lines) {
-        r.local = "Clean"
-        for line in lines.split("\n") {
-            if line == "" { continue }
-            if line.starts_with("!! ") { r.local = "Ignored files present" }
+    if git_output(path, ["status", "--porcelain=v1", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none"]) is .Some(out) {
+        let incomplete = out.stderr.trim() != ""
+        r.local = if incomplete { "Local state incomplete" } else { "Clean" }
+        for line in out.stdout.split("\n") {
+            if line.trim() == "" { continue }
+            if line.starts_with("!! ") { if !incomplete { r.local = "Ignored files present" } }
             else { r.local = "Local changes or untracked files"; break }
         }
     }
@@ -99,22 +129,35 @@ fn review_tree(path: str, online: bool) -> Review needs { std.sys.Process, std.s
         r.remote = if refs == "" { "No cached remote contains HEAD" } else { "On a remote branch · cached" }
     }
     if online {
-        r.pr = "No GitHub origin"
-        if github_slug(git_at(path, ["remote", "get-url", "origin"]) ?? "") is .Some(slug) {
-            // A deleted remote branch does not disprove a merge. Check the PR independently.
-            let query = ".[] | [.head.sha, (if .merged_at then \"merged\" else .state end), .number] | @tsv"
-            if github_at(slug, head, "branches-where-head", ".[].name") is .Some(names) && names != "" {
-                r.remote = "At a GitHub branch tip · live"
+        if git_at(path, ["remote"]) is .Some(remotes) {
+            if !has_remote(remotes, "origin") {
+                r.pr = "No GitHub origin"
+            } else if git_at(path, ["remote", "get-url", "origin"]) is .Some(url) {
+                if github_slug(url) is .Some(slug) {
+                    // A deleted remote branch does not disprove a merge. Check the PR independently.
+                    let query = ".[] | [.head.sha, (if .merged_at then \"merged\" else .state end), .number] | @tsv"
+                    if github_at(slug, head, "branches-where-head", ".[].name") is .Some(names) && names != "" {
+                        r.remote = "At a GitHub branch tip · live"
+                    }
+                    r.pr = if github_at(slug, head, "pulls", query) is .Some(rows) { pr_status(rows, head) } else { "GitHub unavailable · check gh" }
+                } else {
+                    r.pr = "No GitHub origin"
+                }
+            } else {
+                r.pr = "GitHub origin unknown"
             }
-            r.pr = if github_at(slug, head, "pulls", query) is .Some(rows) { pr_status(rows, head) } else { "GitHub unavailable · check gh" }
+        } else {
+            r.pr = "GitHub origin unknown"
         }
     }
     if locked { r.verdict = "Keep · locked worktree" }
     else if in_progress { r.verdict = "Keep · Git operation in progress" }
-    else if branch == "" { r.verdict = "Keep · detached HEAD" }
-    else if r.local != "Clean" { r.verdict = "Keep · inspect local files" }
+    else if detached { r.verdict = "Keep · detached HEAD" }
+    else if r.local == "Local changes or untracked files" || r.local == "Ignored files present" { r.verdict = "Keep · inspect local files" }
+    else if r.local != "Clean" { r.verdict = "Keep · incomplete checks" }
     else if r.pr.starts_with("Open") { r.verdict = "Keep · PR in progress" }
     else if r.remote.contains("ahead") { r.verdict = "Keep · commits ahead" }
-    else if r.pr.starts_with("Merged") && (git_at(path, ["rev-parse", "HEAD"]) ?? "") == head { r.verdict = "Review for removal · merged" }
+    else if !branch_known { r.verdict = "Keep · incomplete checks" }
+    else if r.pr.starts_with("Merged") && git_at(path, ["rev-parse", "HEAD"]) == Option.Some(head.clone()) { r.verdict = "Review for removal · merged" }
     r
 }
