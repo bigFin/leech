@@ -477,6 +477,54 @@ class NixSimulationTests(unittest.TestCase):
                 self.assertLessEqual(len(out.splitlines()), 80)
                 self.assertIn('Incremental NAR size: 0 B', out)
 
+    def test_gui_preview_emits_overlay_markers_prioritized_and_capped(self):
+        # Build > OVERLAY_PATHS freed paths plus one shared path.
+        total_freed = reporter.OVERLAY_PATHS + 25
+        shared = store(total_freed + 10, 'shared-lib')
+        keep = store(total_freed + 11, 'keep-root')
+        freed_nodes = [store(i, f'pkg-{i}') for i in range(total_freed)]
+        info = {keep: metadata(10, shared), shared: metadata(500)}
+        # Assign ascending sizes so largest paths have the highest indices.
+        for i, path in enumerate(freed_nodes):
+            refs = [freed_nodes[i + 1]] if i + 1 < total_freed else [shared]
+            info[path] = metadata((i + 1) * 10, *refs)
+        root_target = freed_nodes[0]
+        fake = FakeNix(f'/old -> {root_target}\n/keep -> {keep}\n', info=info)
+        old_id = reporter.root_id('/old', root_target)
+
+        status, out, err = self.cli(fake, '--gui', '--exclude-id', old_id)
+        self.assertEqual((status, err), (0, ''))
+        self.assertNotRegex(out, r'(?m)^@')
+        lines = out.splitlines()
+        freed_lines = [line for line in lines if line.startswith('+FREED ')]
+        shared_lines = [line for line in lines if line.startswith('+SHARED ')]
+        human_lines = [line for line in lines if not line.startswith(('+FREED ', '+SHARED '))]
+        self.assertLessEqual(len(human_lines), 80)
+        self.assertEqual(len(freed_lines), reporter.OVERLAY_PATHS)
+        self.assertEqual(freed_lines[0], f'+FREED {freed_nodes[-1]}')
+        self.assertEqual(freed_lines[-1], f'+FREED {freed_nodes[total_freed - reporter.OVERLAY_PATHS]}')
+        self.assertEqual(shared_lines, [f'+SHARED {shared}'])
+
+        # Non-GUI modes must never emit overlay marker lines.
+        for mode_args in (('--exclude-root', '/old'), ('--all', '--exclude-root', '/old')):
+            status, cli_out, err = self.cli(fake, *mode_args)
+            self.assertEqual((status, err), (0, ''))
+            self.assertNotIn('+FREED ', cli_out)
+            self.assertNotIn('+SHARED ', cli_out)
+
+        status, json_out, err = self.cli(fake, '--json', '--exclude-root', '/old')
+        self.assertEqual((status, err), (0, ''))
+        payload = json.loads(json_out)
+        self.assertEqual(len(payload['freed_paths']), total_freed)
+        self.assertEqual([row['path'] for row in payload['shared_paths']], [shared])
+
+        # Rejected --gui previews must never emit overlay markers.
+        stale = reporter.root_id('/old', store(99999, 'stale'))
+        status, rej_out, err = self.cli(fake, '--gui', '--exclude-id', stale)
+        self.assertEqual((status, err), (0, ''))
+        self.assertNotIn('+FREED ', rej_out)
+        self.assertNotIn('+SHARED ', rej_out)
+
 
 if __name__ == '__main__':
     unittest.main()

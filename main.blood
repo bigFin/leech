@@ -18,7 +18,7 @@ pub fn main() -> u8 {
         } else if !root.starts_with("/") { root = std.path.normalize(std.path.join(std.sys.Env.var("PWD") ?? "/", root)) }
         if !(std.sys.Fs.exists(root) ?? false) { std.sys.Stdio.eprintln("leech: $root does not exist"); return 1 }
         let now = seconds_now()
-        let app = App { place: short_place(root, home), home: home.clone(), whole: root == "/" || win && root.len() == 3 && root.ends_with(":/"), disk: Disk.new(real_root(root), now), space: space_of(root) }
+        let app = App { place: short_place(root, home), home: home.clone(), whole: root == "/" || win && root.len() == 3 && root.ends_with(":/"), nix_available: nix_available(), disk: Disk.new(real_root(root), now), space: space_of(root) }
         if args.len() > 1 && args[1] == "--render" { return leech.shots.run(move app, args.view_of()[2..args.len()]) }
         if args.len() > 1 && args[1] == "--time" { return time_scan(app.disk.root, now) }
         let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()

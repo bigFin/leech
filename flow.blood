@@ -80,6 +80,7 @@ fn App.restack(mut a: App) {
         if c.node == node || !a.disk.is_dir(c.node) || a.matches_only && a.disk.item_at(c.node).is_some() { break }
         node = c.node
     }
+    a.apply_overlay()
 }
 
 fn App.refresh_flow(mut a: App) {

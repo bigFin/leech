@@ -35,7 +35,7 @@ priv fn vessel_mark(c: Cell, r: ui.Rect, alpha: f32, hot: bool, picked: bool, ti
     let t = time - std.f32.floor(time / 8.0) * 8.0
     let bits = (c.top % 32) + (if hot { 32 } else { 0 }) + (if picked { 64 } else { 0 }) + (if c.group { 128 } else { 0 }) + (if c.node == REST { 256 } else { 0 }) + (if c.depth == 0 { 512 } else { 0 })
     ui.PaintRect {
-        at: r, material: VESSEL, radius: c.contact, border_w: 1.0 + t
+        at: r, material: VESSEL, radius: c.contact + c.overlay.to_f32() * 4.0, border_w: 1.0 + t
         fill: ui.Color { r: std.num.clamp(c.level, 0.0, 1.0), g: c.wave[0], b: c.wave[1], a: alpha }
         border_color: ui.Color { r: c.wave[2], g: c.stir, b: bits.to_f32(), a: 1.0 }
     }
@@ -51,10 +51,10 @@ priv fn category_mark(b: Bar, k: Kind, w: f32, dim: f32, time: f32) -> ui.PaintR
     }
 }
 
-priv fn halo_mark(r: ui.Rect, strength: f32, white: bool) -> ui.PaintRect {
+priv fn halo_mark(r: ui.Rect, strength: f32, white: bool, green: bool) -> ui.PaintRect {
     ui.PaintRect {
         at: ui.Rect.new(r.x - REACH, r.y - REACH, r.w + 2.0 * REACH, r.h + 2.0 * REACH), material: HALO
-        fill: ui.Color { r: strength, g: if white { 1.0 } else { 0.0 }, b: 0.0, a: 1.0 }
+        fill: ui.Color { r: strength, g: if white { 1.0 } else { 0.0 }, b: if green { 1.0 } else { 0.0 }, a: 1.0 }
     }
 }
 
@@ -107,7 +107,10 @@ fragment QuadFOut vessel_fs(
     float stir = float(q.second_ink.y);
     uint bits = uint(float(q.second_ink.z) + 0.5f);
     float seed = float(bits & 31u);
-    bool hot = (bits & 32u) != 0u, picked = (bits & 64u) != 0u, group = (bits & 128u) != 0u, rest = (bits & 256u) != 0u, outer = (bits & 512u) != 0u;
+    bool hot = (bits & 32u) != 0u, picked = (bits & 64u) != 0u, group = (bits & 128u) != 0u, rest = (bits & 256u) != 0u, outer = (bits & 512u) != 0u, bar = (bits & 1024u) != 0u;
+    float ov_raw = float(q.radii.x);
+    uint overlay = bar ? 0u : uint(floor((ov_raw + 0.5f) * 0.25f));
+    float contact = clamp(ov_raw - float(overlay) * 4.0f, 0.0f, 1.0f);
     float time = float(q.border.x) - 1.0f;
     float turn = time / 8.0f;
 
@@ -127,19 +130,29 @@ fragment QuadFOut vessel_fs(
     float3 c;
     if (group) {
         c = mix(float3(0.0072f, 0.0050f, 0.0055f), float3(0.0052f, 0.0036f, 0.0040f), down);
-        if (hot) c *= 1.7f;
+        if (overlay == 1u) c = mix(float3(0.014f, 0.110f, 0.068f), float3(0.009f, 0.072f, 0.045f), down);
+        else if (overlay == 2u) c = mix(c, float3(0.016f, 0.140f, 0.085f), 0.55f);
+        else if (overlay == 3u) c *= 0.46f;
+        if (hot) c *= overlay == 1u ? 1.35f : 1.7f;
     } else {
         float tone = 0.80f + 0.40f * hash1(seed + 3.0f);
         c = mix(float3(0.0205f, 0.0150f, 0.0160f), float3(0.0085f, 0.0060f, 0.0066f), smoothstep(0.0f, 1.0f, down)) * tone;
         c *= 0.62f + 0.38f * smoothstep(0.0f, 0.22f * small + 2.0f, inset);
         c += fine * 0.0065f * exp(-length(p / float2(size.x * 0.55f, size.y * 0.35f + 14.0f)) * 1.6f);
         if (rest) c *= 0.5f;
-        if (hot) c *= 1.6f;
+        if (overlay == 1u) {
+            c = mix(float3(0.032f, 0.340f, 0.200f), float3(0.012f, 0.135f, 0.082f), smoothstep(0.0f, 1.0f, down)) * (0.88f + 0.24f * hash1(seed + 3.0f));
+            c += fine * 0.050f * exp(-p.y / 14.0f) * float3(0.18f, 0.92f, 0.58f);
+        } else if (overlay == 2u) {
+            c = mix(c, float3(0.016f, 0.140f, 0.085f), 0.45f);
+        } else if (overlay == 3u) {
+            c *= 0.46f;
+        }
+        if (hot) c *= overlay == 1u ? 1.32f : 1.6f;
     }
 
     // Width is the measurement. Leave a shallow free surface above it,
     // including on the largest row, and keep the text band dark.
-    bool bar = (bits & 1024u) != 0u;
     float limit = 1.f;
     float lipLight = 0.f;
     if (bar) {
@@ -161,7 +174,7 @@ fragment QuadFOut vessel_fs(
         float top = brim ? -40.0f : max(size.y * (1.0f - level), air);
         float up = top * 0.85f, below = min((size.y - top) * 0.6f, 60.0f);
         // The pointer depresses the surface locally. The displaced liquid rises on both sides.
-        float dx = (p.x - float(q.radii.x) * size.x) / clamp(size.x * .11f, 10.f, 48.f);
+        float dx = (p.x - contact * size.x) / clamp(size.x * .11f, 10.f, 48.f);
         float wake = min(19.f, size.y * .09f) * stir * (1.f - dx * dx) * exp(-.5f * dx * dx);
         if (bar) {
             // A short wake spreads out from the pointer, even on a full row.
@@ -216,6 +229,9 @@ fragment QuadFOut vessel_fs(
         float3 skin = mix(float3(0.36f, 0.016f, 0.020f), float3(1.0f, 0.215f, 0.150f), across);
         if (hot) blood *= 1.22f;
         c = mix(mix(c, skin, face), blood, wet);
+        if (overlay == 1u) c = mix(c, mix(float3(0.14f, 0.82f, 0.50f), float3(0.025f, 0.30f, 0.18f), smoothstep(0.0f, 1.0f, down)), 0.78f * wet);
+        else if (overlay == 2u) c = mix(c, float3(0.03f, 0.26f, 0.15f), 0.28f * wet);
+        else if (overlay == 3u) c *= 0.48f;
         wet = max(wet, face);
     }
 
@@ -239,8 +255,12 @@ fragment QuadFOut vessel_fs(
     float3 edge = mix(float3(0.056f, 0.040f, 0.042f), float3(0.022f, 0.015f, 0.016f), down);
     if (group && !outer) edge *= 0.62f;
     edge = mix(edge, mix(float3(1.0f, 0.13f, 0.11f), float3(0.30f, 0.006f, 0.016f), smoothstep(0.0f, 0.9f, down)), wet * 0.85f);
+    if (overlay == 1u) edge = mix(float3(0.18f, 0.96f, 0.62f), float3(0.05f, 0.52f, 0.32f), smoothstep(0.0f, 0.9f, down));
+    else if (overlay == 2u) edge = mix(edge, float3(0.14f, 0.82f, 0.50f), 0.85f);
+    else if (overlay == 3u) edge *= 0.55f;
     if (hot) edge = mix(edge, float3(0.62f, 0.50f, 0.47f), 0.62f);
-    c = mix(c, edge, ring * (0.35f + 0.65f * smoothstep(4.0f, 14.0f, small)));
+    float rim_mix = (overlay == 1u || overlay == 2u) ? max(0.75f, 0.35f + 0.65f * smoothstep(4.0f, 14.0f, small)) : (0.35f + 0.65f * smoothstep(4.0f, 14.0f, small));
+    c = mix(c, edge, ring * rim_mix);
     if (picked) {
         float band = clamp(0.5f - (d + 2.25f) / (2.0f * aa), 0.0f, 1.0f);
         c = mix(c, float3(0.93f, 0.85f, 0.80f), clamp(inside - band, 0.0f, 1.0f));
@@ -269,7 +289,7 @@ fragment QuadFOut halo_fs(
     float d = sdf_rrect(pt - q.rect.xy - q.rect.zw * 0.5f, half_size, 6.0f, false);
     if (d <= 0.0f || d >= 34.0f) discard_fragment();
     float fall = (exp(-d / 4.5f) * 0.55f + exp(-d / 15.0f) * 0.45f) * smoothstep(34.0f, 14.0f, d);
-    float3 hue = float(q.fill.y) > 0.5f ? float3(0.30f, 0.26f, 0.24f) : float3(0.40f, 0.010f, 0.018f);
+    float3 hue = float(q.fill.y) > 0.5f ? float3(0.30f, 0.26f, 0.24f) : (float(q.fill.z) > 0.5f ? float3(0.030f, 0.42f, 0.24f) : float3(0.40f, 0.010f, 0.018f));
     float3 c = hue * fall * float(q.fill.x) * cover;
     c = max(c + ign_dither(in.pos.xy) * 0.077f, 0.0f);
     return QuadFOut { float4(c, 0.0f), float4(0.0f) };
@@ -394,7 +414,7 @@ fragment QuadFOut flow_fs(
         cover *= max((1.f-smoothstep(5.f,15.f,r))*.35f,max(meniscus,ripple)) * aux.x;
     } else {
         uint flags = uint(data.z);
-        bool active = (flags&1u)!=0u, hot = (flags&2u)!=0u, large = (flags&4u)!=0u;
+        bool active = (flags&1u)!=0u, hot = (flags&2u)!=0u, large = (flags&4u)!=0u, freed = (flags&8u)!=0u, contains = (flags&512u)!=0u, kept = (flags&1024u)!=0u;
         float2 center = p - size*.5f;
         center.y += aux.z*.5f;
         float2 dim = data.xy*.5f;
@@ -411,18 +431,28 @@ fragment QuadFOut flow_fs(
         cover *= 1.f-smoothstep(-.45f,.55f,mask);
         if (dist>0.f && shift>0.f) {
             cover = 1.f;
-            c = active ? mix(float3(.13,.001,.012),red,.43f+.41f*cos(local.x*.028f+t*1.57f)) : float3(.067,.029,.045);
-            c += light*(active?.7f:.19f)*exp(-abs(shift-aux.z)*1.7f);
+            if (freed) {
+                c = mix(float3(.015f,.16f,.095f),float3(.06f,.72f,.42f),.45f+.35f*cos(local.x*.028f+t*1.57f));
+                c += float3(.26f,.96f,.66f)*.65f*exp(-abs(shift-aux.z)*1.7f);
+            } else {
+                c = active ? mix(float3(.13,.001,.012),red,.43f+.41f*cos(local.x*.028f+t*1.57f)) : float3(.067,.029,.045);
+                if (contains) c = mix(c,float3(.03f,.32f,.19f),.55f);
+                else if (kept) c *= .52f;
+                c += (contains ? float3(.20f,.88f,.56f) : light)*(active?.7f:.19f)*exp(-abs(shift-aux.z)*1.7f);
+            }
         } else {
-            float seed = float(flags>>4u);
+            float seed = float((flags>>4u)&31u);
             float tone = .57f+.38f*cos(seed*2.35f);
             float swirl = sin(local.x*.025f+sin(local.y*.07f+t*1.57f)+t*1.57f+seed);
             float vein = sin(local.y*.27f+swirl*2.7f+sin(local.x*.08f-t*1.57f));
             c = float3(.052,.031,.047)*(tone+.12f*swirl);
             if (active) c = red*max(.025f,tone*.62f+.105f*swirl+.072f*vein)+float3(.052,.001,.01);
             if (large) c = mix(red,light,.55f+.4f*swirl);
+            if (freed) c = float3(.055f,.78f,.46f)*max(.18f,tone*.62f+.11f*swirl+.075f*vein)+float3(.012f,.085f,.050f);
+            else if (contains) c = mix(c,float3(.04f,.42f,.25f)*(.65f+.25f*tone),.50f);
+            else if (kept) c *= .50f;
             if (hot) c += float3(.18,.044,.021);
-            c += (hot?float3(1,.8,.66):active?light:float3(.15,.077,.082))*exp(-abs(dist)*1.5f);
+            c += (hot?float3(1,.8,.66):freed?float3(.32f,1.f,.70f):contains?float3(.16f,.85f,.54f):active?light:float3(.15,.077,.082))*exp(-abs(dist)*1.5f);
         }
     }
     if (data.z >= 0.f) cover *= float(q.radii.x);
@@ -500,6 +530,10 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let group = (bits & 128u) != 0u;
     let rest = (bits & 256u) != 0u;
     let outer = (bits & 512u) != 0u;
+    let bar = (bits & 1024u) != 0u;
+    let ov_raw = rad4.x;
+    let overlay = select(u32(floor((ov_raw + 0.5) * 0.25)), 0u, bar);
+    let contact = clamp(ov_raw - f32(overlay) * 4.0, 0.0, 1.0);
     let time = brd.x - 1.0;
     let turn = time / 8.0;
 
@@ -520,19 +554,29 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     var c = vec3<f32>(0.0);
     if (group) {
         c = mix(vec3<f32>(0.0072, 0.0050, 0.0055), vec3<f32>(0.0052, 0.0036, 0.0040), down);
-        if (hot) { c *= 1.7; }
+        if (overlay == 1u) { c = mix(vec3<f32>(0.014, 0.110, 0.068), vec3<f32>(0.009, 0.072, 0.045), down); }
+        else if (overlay == 2u) { c = mix(c, vec3<f32>(0.016, 0.140, 0.085), 0.55); }
+        else if (overlay == 3u) { c *= 0.46; }
+        if (hot) { c *= select(1.7, 1.35, overlay == 1u); }
     } else {
         let tone = 0.80 + 0.40 * lx_hash1(seed + 3.0);
         c = mix(vec3<f32>(0.0205, 0.0150, 0.0160), vec3<f32>(0.0085, 0.0060, 0.0066), smoothstep(0.0, 1.0, down)) * tone;
         c *= 0.62 + 0.38 * smoothstep(0.0, 0.22 * small + 2.0, inset);
         c += fine * 0.0065 * exp(-length(p / vec2<f32>(size.x * 0.55, size.y * 0.35 + 14.0)) * 1.6);
         if (rest) { c *= 0.5; }
-        if (hot) { c *= 1.6; }
+        if (overlay == 1u) {
+            c = mix(vec3<f32>(0.032, 0.340, 0.200), vec3<f32>(0.012, 0.135, 0.082), smoothstep(0.0, 1.0, down)) * (0.88 + 0.24 * lx_hash1(seed + 3.0));
+            c += fine * 0.050 * exp(-p.y / 14.0) * vec3<f32>(0.18, 0.92, 0.58);
+        } else if (overlay == 2u) {
+            c = mix(c, vec3<f32>(0.016, 0.140, 0.085), 0.45);
+        } else if (overlay == 3u) {
+            c *= 0.46;
+        }
+        if (hot) { c *= select(1.6, 1.32, overlay == 1u); }
     }
 
     // Width is the measurement. Leave a shallow free surface above it,
     // including on the largest row, and keep the text band dark.
-    let bar = (bits & 1024u) != 0u;
     var limit = 1.0;
     var lip_light = 0.0;
     if (bar) {
@@ -555,7 +599,7 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         let up = top * 0.85;
         let below = min((size.y - top) * 0.6, 60.0);
         // The pointer depresses the surface locally. The displaced liquid rises on both sides.
-        let dx = (p.x - rad4.x * size.x) / clamp(size.x * 0.11, 10.0, 48.0);
+        let dx = (p.x - contact * size.x) / clamp(size.x * 0.11, 10.0, 48.0);
         var wake = min(19.0, size.y * 0.09) * stir * (1.0 - dx * dx) * exp(-0.5 * dx * dx);
         if (bar) {
             // A short wake spreads out from the pointer, even on a full row.
@@ -615,6 +659,9 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         let skin = mix(vec3<f32>(0.36, 0.016, 0.020), vec3<f32>(1.0, 0.215, 0.150), across);
         if (hot) { blood *= 1.22; }
         c = mix(mix(c, skin, face), blood, wet);
+        if (overlay == 1u) { c = mix(c, mix(vec3<f32>(0.14, 0.82, 0.50), vec3<f32>(0.025, 0.30, 0.18), smoothstep(0.0, 1.0, down)), 0.78 * wet); }
+        else if (overlay == 2u) { c = mix(c, vec3<f32>(0.03, 0.26, 0.15), 0.28 * wet); }
+        else if (overlay == 3u) { c *= 0.48; }
         wet = max(wet, face);
     }
 
@@ -638,8 +685,13 @@ fn vessel_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     var edge = mix(vec3<f32>(0.056, 0.040, 0.042), vec3<f32>(0.022, 0.015, 0.016), down);
     if (group && !outer) { edge *= 0.62; }
     edge = mix(edge, mix(vec3<f32>(1.0, 0.13, 0.11), vec3<f32>(0.30, 0.006, 0.016), smoothstep(0.0, 0.9, down)), wet * 0.85);
+    if (overlay == 1u) { edge = mix(vec3<f32>(0.18, 0.96, 0.62), vec3<f32>(0.05, 0.52, 0.32), smoothstep(0.0, 0.9, down)); }
+    else if (overlay == 2u) { edge = mix(edge, vec3<f32>(0.14, 0.82, 0.50), 0.85); }
+    else if (overlay == 3u) { edge *= 0.55; }
     if (hot) { edge = mix(edge, vec3<f32>(0.62, 0.50, 0.47), 0.62); }
-    c = mix(c, edge, ring * (0.35 + 0.65 * smoothstep(4.0, 14.0, small)));
+    let base_rim = 0.35 + 0.65 * smoothstep(4.0, 14.0, small);
+    let rim_mix = select(base_rim, max(0.75, base_rim), overlay == 1u || overlay == 2u);
+    c = mix(c, edge, ring * rim_mix);
     if (picked) {
         let band = clamp(0.5 - (d + 2.25) / (2.0 * aa), 0.0, 1.0);
         c = mix(c, vec3<f32>(0.93, 0.85, 0.80), clamp(inside - band, 0.0, 1.0));
@@ -674,7 +726,7 @@ fn halo_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let d = sdf_rrect(pt - q.rect.xy - q.rect.zw * 0.5, half_size, 6.0, false);
     if (d <= 0.0 || d >= 34.0) { return vec4<f32>(0.0); }
     let fall = (exp(-d / 4.5) * 0.55 + exp(-d / 15.0) * 0.45) * lx_back(34.0, 14.0, d);
-    let hue = select(vec3<f32>(0.40, 0.010, 0.018), vec3<f32>(0.30, 0.26, 0.24), fill.y > 0.5);
+    let hue = select(select(vec3<f32>(0.40, 0.010, 0.018), vec3<f32>(0.030, 0.42, 0.24), fill.z > 0.5), vec3<f32>(0.30, 0.26, 0.24), fill.y > 0.5);
     var c = hue * fall * fill.x * cover;
     c = max(c + vec3<f32>(ign_dither(in.pos.xy) * 0.077), vec3<f32>(0.0));
     return vec4<f32>(c, 0.0);
@@ -845,6 +897,9 @@ fn flow_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         let is_active = (flags & 1u) != 0u;
         let hot = (flags & 2u) != 0u;
         let large = (flags & 4u) != 0u;
+        let freed = (flags & 8u) != 0u;
+        let contains = (flags & 512u) != 0u;
+        let kept = (flags & 1024u) != 0u;
         var center = p - size * 0.5;
         center.y += aux.z * 0.5;
         let dim = data.xy * 0.5;
@@ -863,18 +918,32 @@ fn flow_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         cover *= 1.0 - smoothstep(-0.45, 0.55, mask);
         if (dist > 0.0 && shift > 0.0) {
             cover = 1.0;
-            c = select(vec3<f32>(0.067, 0.029, 0.045), mix(vec3<f32>(0.13, 0.001, 0.012), red, 0.43 + 0.41 * cos(local.x * 0.028 + t * 1.57)), is_active);
-            c += light * select(0.19, 0.7, is_active) * exp(-abs(shift - aux.z) * 1.7);
+            if (freed) {
+                c = mix(vec3<f32>(0.015, 0.16, 0.095), vec3<f32>(0.06, 0.72, 0.42), 0.45 + 0.35 * cos(local.x * 0.028 + t * 1.57));
+                c += vec3<f32>(0.26, 0.96, 0.66) * 0.65 * exp(-abs(shift - aux.z) * 1.7);
+            } else {
+                c = select(vec3<f32>(0.067, 0.029, 0.045), mix(vec3<f32>(0.13, 0.001, 0.012), red, 0.43 + 0.41 * cos(local.x * 0.028 + t * 1.57)), is_active);
+                if (contains) { c = mix(c, vec3<f32>(0.03, 0.32, 0.19), 0.55); }
+                else if (kept) { c *= 0.52; }
+                c += select(light, vec3<f32>(0.20, 0.88, 0.56), contains) * select(0.19, 0.7, is_active) * exp(-abs(shift - aux.z) * 1.7);
+            }
         } else {
-            let seed = f32(flags >> 4u);
+            let seed = f32((flags >> 4u) & 31u);
             let tone = 0.57 + 0.38 * cos(seed * 2.35);
             let swirl = sin(local.x * 0.025 + sin(local.y * 0.07 + t * 1.57) + t * 1.57 + seed);
             let vein = sin(local.y * 0.27 + swirl * 2.7 + sin(local.x * 0.08 - t * 1.57));
             c = vec3<f32>(0.052, 0.031, 0.047) * (tone + 0.12 * swirl);
             if (is_active) { c = red * max(0.025, tone * 0.62 + 0.105 * swirl + 0.072 * vein) + vec3<f32>(0.052, 0.001, 0.01); }
             if (large) { c = mix(red, light, 0.55 + 0.4 * swirl); }
+            if (freed) { c = vec3<f32>(0.055, 0.78, 0.46) * max(0.18, tone * 0.62 + 0.11 * swirl + 0.075 * vein) + vec3<f32>(0.012, 0.085, 0.050); }
+            else if (contains) { c = mix(c, vec3<f32>(0.04, 0.42, 0.25) * (0.65 + 0.25 * tone), 0.50); }
+            else if (kept) { c *= 0.50; }
             if (hot) { c += vec3<f32>(0.18, 0.044, 0.021); }
-            c += select(select(vec3<f32>(0.15, 0.077, 0.082), light, is_active), vec3<f32>(1.0, 0.8, 0.66), hot) * exp(-abs(dist) * 1.5);
+            var rim_tint = select(vec3<f32>(0.15, 0.077, 0.082), light, is_active);
+            if (contains) { rim_tint = vec3<f32>(0.16, 0.85, 0.54); }
+            if (freed) { rim_tint = vec3<f32>(0.32, 1.0, 0.70); }
+            if (hot) { rim_tint = vec3<f32>(1.0, 0.8, 0.66); }
+            c += rim_tint * exp(-abs(dist) * 1.5);
         }
     }
     if (data.z >= 0.0) { cover *= f16x4(q.radii).x; }

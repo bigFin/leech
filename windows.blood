@@ -102,13 +102,27 @@ fn Scan.list_windows(s: Scan, job: Work, mut me: Listed, mut mine: Vec<Work>, mu
 
 /// Direct3D has no Metal material slots. Draw the same spring and wave state with ordinary quads.
 fn windows_cell(mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32, hot: bool) {
-    let edge = if hot { 0xffc7ba } else if c.level > 0.0 { 0xb63b46 } else { 0x503b42 }
-    let _ = v.paint_rect(ui.PaintRect { at: r, radius: 4.0, fill: ink(if hot { 0x53303b } else { 0x281e24 }, alpha), border_w: 1.0, border_color: ink(edge, alpha) })
+    let freed = c.overlay == OVERLAY_FREED
+    let contains = c.overlay == OVERLAY_CONTAINS
+    let kept = c.overlay == OVERLAY_KEPT
+    let edge = if freed { if hot { 0x7effc8 } else { 0x30d98b } }
+        else if contains { if hot { 0x6ef2ba } else { 0x28b878 } }
+        else if kept { if hot { 0x8f7a80 } else { 0x2f252a } }
+        else if hot { 0xffc7ba } else if c.level > 0.0 { 0xb63b46 } else { 0x503b42 }
+    let bg = if freed { if hot { 0x165f42 } else { 0x0e4430 } }
+        else if contains { if hot { 0x164a37 } else { 0x102e24 } }
+        else if kept { if hot { 0x2a2026 } else { 0x171216 } }
+        else if hot { 0x53303b } else { 0x281e24 }
+    let _ = v.paint_rect(ui.PaintRect { at: r, radius: 4.0, fill: ink(bg, alpha), border_w: 1.0, border_color: ink(edge, alpha) })
     if c.group || c.level <= 0.0 || r.w < 3.0 || r.h < 3.0 { return }
     let h = r.h - 2.0
     let amount = std.num.clamp(c.level * h - air(h), 1.0, h)
     let cols: u64 = if r.w > 44.0 && h > 32.0 && (c.stir > 0.0 || c.wave[0] != 0.0) { 40 } else { 1 }
     let width = (r.w - 2.0) / cols.to_f32()
+    let body_rgb = if freed { if hot { 0x22b372 } else { 0x188f5a } }
+        else if kept { if hot { 0x6b2833 } else { 0x4d1721 } }
+        else if hot { 0xd61731 } else { 0x9c1025 }
+    let top_rgb = if freed { 0x78f5bc } else if kept { 0x8a484c } else { 0xff6655 }
     for i in 0..cols {
         let x = r.x + 1.0 + width * i.to_f32()
         let depth = amount
@@ -118,9 +132,9 @@ fn windows_cell(mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32, hot: bool)
             depth = std.num.clamp(depth, 1.0, h)
         }
         let y = r.y + r.h - depth - 1.0
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, width, depth), fill: ink(if hot { 0xd61731 } else { 0x9c1025 }, alpha) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, width, depth), fill: ink(body_rgb, alpha) })
         if depth > 4.0 {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, width, 2.0), fill: ink(0xff6655, alpha) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, width, 2.0), fill: ink(top_rgb, alpha) })
         }
     }
 }

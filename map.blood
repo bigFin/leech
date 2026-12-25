@@ -41,6 +41,8 @@ pub const MODES: u64 = 3
     stir: f32 = 0.0
     /// Horizontal position of the last impulse, as a fraction of the width.
     contact: f32 = 0.5
+    /// Nix What-If overlay state: 0 = none, 1 = freed, 2 = contains freed, 3 = kept store sibling.
+    overlay: u8 = 0
 }
 
 @derive(Copy) priv struct Part { node: u32, bytes: u64 }

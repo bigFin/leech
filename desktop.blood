@@ -129,6 +129,28 @@ fn reveal_items(path: str) -> str {
     "['${uri.replace("'", "%27")}']"
 }
 
+/// Checks whether `program` resolves to an executable regular file on `PATH` without spawning a process.
+priv fn on_path(program: str) -> bool needs { std.sys.Env, std.os.Libc } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let full = if dir.ends_with("/") { "$dir$program" } else { "$dir/$program" }
+        let ok = try {
+            let st = std.os.stat_bytes(std.bytes.of_str(full).view_of())?
+            let mode = std.sys.stat_mode(st)
+            (mode & 0xF000) == 0x8000 && (mode & 0x49) != 0
+        } catch { std.os.Errno { .. } => false }
+        if ok { return true }
+    }
+    false
+}
+
+/// True on Linux when Nix (`nix-store`, `nix`) and the optional `leech-nix-report` helper are on `PATH`.
+fn nix_available() -> bool needs { std.sys.Env, std.os.Libc } {
+    if !std.os.linux() { return false }
+    on_path("nix-store") && on_path("nix") && on_path("leech-nix-report")
+}
+
 /// The packaged helper uses the machine's Nix client. Cancel it on window shutdown.
 fn nix_report(closing: std.sync.Atomic<bool>, simulate: bool, ids: Vec<str>, why: str) -> Vec<str> needs { std.sys.Process } {
     let cmd = std.sys.command("leech-nix-report")

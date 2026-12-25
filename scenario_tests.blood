@@ -87,3 +87,188 @@ test "What if paging keeps selection by ID and refresh discards stale IDs" {
     a.act(.Scenario(.Report))
     assert a.nix_open && !a.scenario.open
 }
+
+priv const FREED_STORE: str = "/nix/store/00000000000000000000000000000001-freed-pkg"
+priv const KEPT_STORE: str = "/nix/store/00000000000000000000000000000002-kept-pkg"
+
+priv fn nix_test_disk() -> Disk {
+    let d = Disk.new("/", 100)
+    let b = Batch.new()
+    // 0: "/", 1: nix, 2: home, 3: store, 4: freed-pkg, 5: kept-pkg, 6: bin, 7: lib, 8: tool, 9: libkept.so, 10: notes.txt
+    b.add_kid(1, std.bytes.of_str("nix").view_of(), true, 0, 100)
+    b.add_kid(2, std.bytes.of_str("home").view_of(), true, 0, 100)
+    b.listed.push(Listed { id: 0, loose: 0, files: 0, newest: 100, marks: 0, kids_at: 0, kids_end: 2, links_at: 0 })
+
+    b.add_kid(3, std.bytes.of_str("store").view_of(), true, 0, 100)
+    b.listed.push(Listed { id: 1, loose: 0, files: 0, newest: 100, marks: 0, kids_at: 2, kids_end: 3, links_at: 0 })
+
+    b.add_kid(10, std.bytes.of_str("notes.txt").view_of(), false, 100_000_000, 100)
+    b.listed.push(Listed { id: 2, loose: 0, files: 1, newest: 100, marks: 0, kids_at: 3, kids_end: 4, links_at: 0 })
+
+    b.add_kid(4, std.bytes.of_str("00000000000000000000000000000001-freed-pkg").view_of(), true, 0, 100)
+    b.add_kid(5, std.bytes.of_str("00000000000000000000000000000002-kept-pkg").view_of(), true, 0, 100)
+    b.listed.push(Listed { id: 3, loose: 0, files: 0, newest: 100, marks: 0, kids_at: 4, kids_end: 6, links_at: 0 })
+
+    b.add_kid(6, std.bytes.of_str("bin").view_of(), true, 0, 100)
+    b.listed.push(Listed { id: 4, loose: 50_000_000, files: 1, newest: 100, marks: 0, kids_at: 6, kids_end: 7, links_at: 0 })
+
+    b.add_kid(7, std.bytes.of_str("lib").view_of(), true, 0, 100)
+    b.listed.push(Listed { id: 5, loose: 0, files: 0, newest: 100, marks: 0, kids_at: 7, kids_end: 8, links_at: 0 })
+
+    b.add_kid(8, std.bytes.of_str("tool").view_of(), false, 200_000_000, 100)
+    b.listed.push(Listed { id: 6, loose: 0, files: 1, newest: 100, marks: 0, kids_at: 8, kids_end: 9, links_at: 0 })
+
+    b.add_kid(9, std.bytes.of_str("libkept.so").view_of(), false, 150_000_000, 100)
+    b.listed.push(Listed { id: 7, loose: 0, files: 1, newest: 100, marks: 0, kids_at: 9, kids_end: 10, links_at: 0 })
+
+    d.merge(move b)
+    d.finish()
+    d
+}
+
+test "What if preview parses overlay markers cleanly and toggles or clears map overlay" {
+    if !std.os.linux() { return }
+    let a = App { place: "/", disk: nix_test_disk(), nix_open: true }
+    a.resize(1200.0, 800.0)
+    a.act(.Scenario(.Choose))
+    a.jobs.clear()
+    a.take(.Simulation(["@$FIRST_ID old | 200 MiB | /nix/var/nix/profiles/system-42-link"]))
+    a.act(.Scenario(.Select(0)))
+    a.act(.Scenario(.Preview))
+    a.jobs.clear()
+    a.take(.Simulation([
+        "Read-only Nix root simulation (store references only)",
+        "Incremental NAR size: 200.0 MiB across 1 paths",
+        "+FREED $FREED_STORE",
+        "+SHARED $KEPT_STORE",
+        "+FREED relative/ignored"
+    ]))
+    assert a.scenario.preview && a.scenario.overlay_active
+    // Malformed relative +FREED falls back to lines; valid markers are stripped out of human lines.
+    assert a.scenario.lines.len() == 3
+    assert a.scenario.lines[0].starts_with("Read-only") && a.scenario.lines[1].starts_with("Incremental NAR")
+    assert a.scenario.freed_paths.len() == 1 && a.scenario.freed_paths.contains(FREED_STORE)
+    assert a.scenario.shared_paths.len() == 1 && a.scenario.shared_paths.contains(KEPT_STORE)
+    assert a.scenario.freed_ancestors.contains("/nix/store") && a.scenario.freed_ancestors.contains("/nix") && a.scenario.freed_ancestors.contains("/")
+
+    // Toggle off and back on from preview.
+    a.act(.Scenario(.ToggleOverlay))
+    assert !a.scenario.overlay_active
+    a.act(.Scenario(.ToggleOverlay))
+    assert a.scenario.overlay_active
+
+    // Show on map closes Nix view while preserving overlay and shrinks map height for the banner.
+    let before_h = a.map_size().1
+    a.act(.Scenario(.ShowOnMap))
+    assert !a.nix_open && !a.scenario.open && a.scenario.overlay_active
+    assert a.map_size().1 == before_h
+
+    // Back to What if? returns directly to the active preview.
+    a.act(.Scenario(.OpenWhatIf))
+    assert a.nix_open && a.scenario.open && a.scenario.preview && a.scenario.selected.len() == 1
+
+    // Closing Nix while overlay is active keeps the overlay on the map.
+    a.act(.CloseNix)
+    assert !a.nix_open && !a.scenario.open && a.scenario.overlay_active
+
+    // Clear overlay from the map restores full map height and clears state.
+    a.act(.Scenario(.ClearOverlay))
+    assert !a.scenario.overlay_active && a.scenario.freed_paths.is_empty() && a.scenario.selected.is_empty()
+    assert a.map_size().1 == before_h + OVERLAY_BAR_H
+}
+
+test "What if overlay matches freed paths, descendants, ancestors, kept siblings, and 3D tiles" {
+    if !std.os.linux() { return }
+    let a = App { place: "/", disk: nix_test_disk(), nix_open: true }
+    a.flow.enabled = true
+    a.resize(1200.0, 800.0)
+    a.act(.Scenario(.Choose))
+    a.jobs.clear()
+    a.take(.Simulation(["@$FIRST_ID old | 200 MiB | /nix/var/nix/profiles/system-42-link"]))
+    a.act(.Scenario(.Select(0)))
+    a.act(.Scenario(.Preview))
+    a.jobs.clear()
+    a.take(.Simulation(["Incremental NAR size: 200.0 MiB across 1 paths", "+FREED $FREED_STORE", "+SHARED $KEPT_STORE"]))
+    a.act(.Scenario(.ShowOnMap))
+
+    assert store_entry(FREED_STORE) == .Some(FREED_STORE.clone())
+    assert store_entry("$FREED_STORE/bin/tool") == .Some(FREED_STORE.clone())
+    assert store_entry("/nix/store").is_none()
+    assert store_entry("/home/notes.txt").is_none()
+
+    assert a.scenario.overlay_for_path(FREED_STORE) == OVERLAY_FREED
+    assert a.scenario.overlay_for_path("$FREED_STORE/bin/tool") == OVERLAY_FREED
+    assert a.scenario.overlay_for_path("/nix/store") == OVERLAY_CONTAINS
+    assert a.scenario.overlay_for_path("/nix/store/") == OVERLAY_CONTAINS
+    assert a.scenario.overlay_for_path("/nix") == OVERLAY_CONTAINS
+    assert a.scenario.overlay_for_path("/") == OVERLAY_CONTAINS
+    assert a.scenario.overlay_for_path(KEPT_STORE) == OVERLAY_KEPT
+    assert a.scenario.overlay_for_path("$KEPT_STORE/lib/libkept.so") == OVERLAY_KEPT
+    assert a.scenario.overlay_for_path("/home/notes.txt") == OVERLAY_NONE
+
+    // Focus /nix/store (node 3) and verify treemap cell overlay states.
+    a.act(.Go(3))
+    let saw_freed = false
+    let saw_kept = false
+    for c in a.cells {
+        if c.node == 4 || c.node == 6 || c.node == 8 { assert c.overlay == OVERLAY_FREED; saw_freed = true }
+        if c.node == 5 || c.node == 7 || c.node == 9 { assert c.overlay == OVERLAY_KEPT; saw_kept = true }
+    }
+    assert saw_freed && saw_kept
+
+    // Focus the freed store entry itself (node 4) and verify REST small-files cell inherits OVERLAY_FREED.
+    a.act(.Go(4))
+    let saw_rest_freed = false
+    for c in a.cells {
+        if c.node == REST { assert c.overlay == OVERLAY_FREED; saw_rest_freed = true }
+        else { assert c.overlay == OVERLAY_FREED }
+    }
+    assert saw_rest_freed
+
+    // 3D cutaway tiles also carry overlay states.
+    a.act(.Go(3))
+    a.act(.ThreeD(true))
+    assert !a.flow.layers.is_empty()
+    let saw_3d_freed = false
+    for c in a.flow.layers[0].tiles {
+        if c.node == 4 || c.node == 6 || c.node == 8 { assert c.overlay == OVERLAY_FREED; saw_3d_freed = true }
+    }
+    assert saw_3d_freed
+
+    // Clearing overlay resets every cell back to OVERLAY_NONE.
+    a.act(.Scenario(.ClearOverlay))
+    for c in a.cells { assert c.overlay == OVERLAY_NONE }
+    for c in a.flow.layers[0].tiles { assert c.overlay == OVERLAY_NONE }
+}
+
+test "Why kept from a selected store path opens What if preview with normalized path and renders cleanly" {
+    if !std.os.linux() { return }
+    let a = App { place: "/", disk: nix_test_disk(), nix_open: true }
+    a.resize(900.0, 640.0)
+    a.act(.Scenario(.Choose))
+    a.jobs.clear()
+    a.take(.Simulation(["@$FIRST_ID old | 200 MiB | /nix/var/nix/profiles/system-42-link"]))
+    a.act(.Scenario(.Select(0)))
+    a.act(.Scenario(.Preview))
+    a.jobs.clear()
+    a.take(.Simulation(["Incremental NAR size: 200.0 MiB across 1 paths", "+FREED $FREED_STORE", "+SHARED $KEPT_STORE"]))
+
+    // Render preview view with overlay controls at minimum window size.
+    let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+
+    // Jump to map, focus /nix/store, select the kept file inside KEPT_STORE, and render the overlay banner + inspector card.
+    a.act(.Scenario(.ShowOnMap))
+    a.act(.Go(3))
+    a.picked = .Some(9)
+    scene.invalidate()
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+
+    // Trigger WhyKept with the nested file path; verify normalization to top-level KEPT_STORE and Preview job.
+    a.act(.Scenario(.WhyKept(a.disk.path(9))))
+    assert a.nix_open && a.scenario.open && a.scenario.preview && a.nix_loading
+    assert a.scenario.why == KEPT_STORE
+    assert a.jobs.len() == 1
+    assert a.jobs[0] is .Simulate { ids, why } && ids.len() == 1 && ids[0] == FIRST_ID && why == KEPT_STORE
+}

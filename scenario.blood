@@ -2,7 +2,15 @@
 /// against a fresh snapshot before comparing the reachable store paths.
 namespace leech
 
-@derive(Eq) pub enum ScenarioAction { Choose, Report, Select(u64), Search(str), Why(str), Page(bool), Clear, Preview, Edit, Selected }
+pub const OVERLAY_NONE: u8 = 0
+pub const OVERLAY_FREED: u8 = 1
+pub const OVERLAY_CONTAINS: u8 = 2
+pub const OVERLAY_KEPT: u8 = 3
+
+@derive(Eq) pub enum ScenarioAction {
+    Choose, Report, Select(u64), Search(str), Why(str), Page(bool), Clear, Preview, Edit, Selected,
+    ToggleOverlay, ClearOverlay, ShowOnMap, OpenWhatIf, WhyKept(str)
+}
 struct RootChoice { id: str, label: str }
 struct Scenario {
     open: bool = false
@@ -15,10 +23,16 @@ struct Scenario {
     query: str = ""
     why: str = ""
     lines: Vec<str> = []
+    freed_paths: std.Set<str> = std.Set.new()
+    freed_ancestors: std.Set<str> = std.Set.new()
+    shared_paths: std.Set<str> = std.Set.new()
+    overlay_active: bool = false
 }
 
 priv const ROOT_PAGE: u64 = 10
 priv const MAX_SELECTED: u64 = 128
+priv const FREED_PREFIX: str = "+FREED "
+priv const SHARED_PREFIX: str = "+SHARED "
 
 priv fn root_row(line: str) -> bool {
     if line.len() < 67 || !line.starts_with("@") || line.byte(65) != ' ' { return false }
@@ -29,14 +43,97 @@ priv fn root_row(line: str) -> bool {
     true
 }
 
+priv fn overlay_path(line: str, prefix: str) -> Option<str> {
+    if !line.starts_with(prefix) || line.len() <= prefix.len() { return .None }
+    let path = line[prefix.len()..line.len()].clone()
+    if !path.starts_with("/") { return .None }
+    .Some(move path)
+}
+
+/// Extracts the top-level `/nix/store/<entry>` path for any path at or below a Nix store object.
+pub fn store_entry(path: str) -> Option<str> {
+    let prefix = "/nix/store/"
+    if !path.starts_with(prefix) || path.len() <= prefix.len() { return .None }
+    let start = prefix.len()
+    let end = path.find_from("/", start) ?? path.len()
+    if end == start { return .None }
+    .Some(path[0..end].clone())
+}
+
+priv fn add_ancestors(mut set: std.Set<str>, path: str) {
+    let cur = path.clone()
+    loop {
+        let next = try { std.path.parent(cur)? } catch { NotFound {} => break }
+        if next.is_empty() || next == cur { break }
+        if !set.insert(next.clone()) { break }
+        cur = move next
+    }
+}
+
+fn Scenario.clear_overlay(mut s: Scenario) {
+    s.freed_paths.clear()
+    s.freed_ancestors.clear()
+    s.shared_paths.clear()
+    s.overlay_active = false
+}
+
+pub fn Scenario.overlay_for_path(s: Scenario, path: str) -> u8 {
+    if !s.overlay_active { return OVERLAY_NONE }
+    let clean = if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    if s.freed_paths.contains(clean) { return OVERLAY_FREED }
+    if store_entry(clean) is .Some(entry) {
+        return if s.freed_paths.contains(entry) { OVERLAY_FREED } else { OVERLAY_KEPT }
+    }
+    if s.freed_ancestors.contains(clean) { return OVERLAY_CONTAINS }
+    OVERLAY_NONE
+}
+
 fn Scenario.receive(mut s: Scenario, lines: Vec<str>) {
     s.lines.clear()
+    if s.preview { s.clear_overlay() }
     for line in lines {
         if !s.preview && root_row(line) {
             s.choices.push(RootChoice { id: line[1..65].clone(), label: line[66..line.len()].clone() })
+        } else if s.preview && overlay_path(line, FREED_PREFIX) is .Some(path) {
+            add_ancestors(mut s.freed_ancestors, path)
+            let _ = s.freed_paths.insert(move path)
+        } else if s.preview && overlay_path(line, SHARED_PREFIX) is .Some(path) {
+            let _ = s.shared_paths.insert(move path)
         } else { s.lines.push(line.clone()) }
     }
-    if !s.preview { s.filter_roots() }
+    if s.preview { s.overlay_active = !s.freed_paths.is_empty() }
+    else { s.filter_roots() }
+}
+
+priv fn cell_overlay(d: Disk, s: Scenario, cs: Vec<Cell>, i: u64, focus: u32) -> u8 {
+    if !s.overlay_active { return OVERLAY_NONE }
+    let c = cs[i]
+    if c.node == REST {
+        let holder = if c.up != NONE && c.up.to_u64() < cs.len() { cs[c.up.to_u64()].node } else { focus }
+        if holder == REST { return OVERLAY_NONE }
+        let state = s.overlay_for_path(d.path(holder))
+        return if state == OVERLAY_FREED || state == OVERLAY_KEPT { state } else { OVERLAY_NONE }
+    }
+    s.overlay_for_path(d.path(c.node))
+}
+
+fn App.apply_overlay(mut a: App) {
+    for i in 0..a.cells.len() {
+        a.cells[i].overlay = cell_overlay(a.disk, a.scenario, a.cells, i, a.focus)
+    }
+    for c in mut a.past {
+        c.overlay = if a.scenario.overlay_active && c.node != REST {
+            a.scenario.overlay_for_path(a.disk.path(c.node))
+        } else { OVERLAY_NONE }
+    }
+    for li in 0..a.flow.layers.len() {
+        let root = a.flow.layers[li].root
+        let n = a.flow.layers[li].tiles.len()
+        for i in 0..n {
+            let ov = cell_overlay(a.disk, a.scenario, a.flow.layers[li].tiles, i, root)
+            a.flow.layers[li].tiles[i].overlay = ov
+        }
+    }
 }
 
 fn Scenario.filter_roots(mut s: Scenario) {
@@ -50,17 +147,83 @@ fn Scenario.filter_roots(mut s: Scenario) {
     s.page = std.num.min(s.page, s.visible.len().saturating_sub(1) / ROOT_PAGE)
 }
 
+fn App.scenario_map_action(mut a: App, action: ScenarioAction) {
+    match action {
+        .ClearOverlay => {
+            a.scenario = Scenario {}
+            if a.w > 0.0 && a.h > 0.0 { a.lay_out(false) } else { a.apply_overlay() }
+        }
+        .OpenWhatIf => {
+            if !std.os.linux() || !a.nix_available || a.navigating || (a.busy && !a.reading) { return }
+            a.armed = false
+            a.bulk.review = false
+            a.volumes = .None
+            a.nix_open = true
+            a.scenario.open = true
+            if a.scenario.choices.is_empty() && !a.scenario.preview && !a.nix_loading {
+                a.nix_loading = true
+                a.jobs.push(.Simulate { ids: [], why: "" })
+            }
+        }
+        .WhyKept(path) => {
+            if !std.os.linux() || !a.nix_available || a.navigating || (a.busy && !a.reading) || a.nix_loading { return }
+            if a.scenario.selected.is_empty() { return }
+            let target = store_entry(path) ?? path.clone()
+            if target.is_empty() { return }
+            a.armed = false
+            a.bulk.review = false
+            a.volumes = .None
+            a.nix_open = true
+            a.scenario.open = true
+            a.scenario.preview = true
+            a.scenario.why = target.clone()
+            a.scenario.lines.clear()
+            a.scenario.clear_overlay()
+            a.apply_overlay()
+            a.nix_loading = true
+            a.jobs.push(.Simulate { ids: a.scenario.selected.clone(), why: move target })
+        }
+        _ => {}
+    }
+}
+
 fn App.scenario_action(mut a: App, action: ScenarioAction) {
     if !a.nix_open || a.nix_loading { return }
-    if action is .Report { a.scenario = Scenario {}; return }
+    if action is .Report { a.scenario = Scenario {}; a.apply_overlay(); return }
     if action is .Choose {
         a.scenario = Scenario { open: true }
+        a.apply_overlay()
         a.nix_loading = true
         a.jobs.push(.Simulate { ids: [], why: "" })
         return
     }
     if !a.scenario.open { return }
-    if action is .Edit { a.scenario.preview = false; a.scenario.lines.clear(); return }
+    if action is .Edit {
+        a.scenario.preview = false
+        a.scenario.lines.clear()
+        a.scenario.clear_overlay()
+        a.apply_overlay()
+        return
+    }
+    if action is .ToggleOverlay {
+        if !a.scenario.preview { return }
+        a.scenario.overlay_active = !a.scenario.overlay_active
+        a.apply_overlay()
+        return
+    }
+    if action is .ShowOnMap {
+        if !a.scenario.preview { return }
+        a.scenario.overlay_active = true
+        a.nix_open = false
+        a.scenario.open = false
+        if a.w > 0.0 && a.h > 0.0 { a.lay_out(false) } else { a.apply_overlay() }
+        return
+    }
+    if action is .ClearOverlay {
+        a.scenario.clear_overlay()
+        a.apply_overlay()
+        return
+    }
     if a.scenario.preview { return }
     match action {
         .Search(text) => { a.scenario.query = text.clone(); a.scenario.page = 0; a.scenario.filter_roots() }
@@ -96,6 +259,8 @@ fn App.scenario_action(mut a: App, action: ScenarioAction) {
             if a.scenario.selected.is_empty() { return }
             a.scenario.preview = true
             a.scenario.lines.clear()
+            a.scenario.clear_overlay()
+            a.apply_overlay()
             a.nix_loading = true
             a.jobs.push(.Simulate { ids: a.scenario.selected.clone(), why: a.scenario.why.trim() })
         }

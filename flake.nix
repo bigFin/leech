@@ -12,6 +12,12 @@
         '';
         default = import ./package.nix {
           report = self.packages.${system}.report;
+          withNixReport = true;
+          pkgs = nixpkgs.legacyPackages.${system};
+          shell = shells.default;
+        };
+        without-nix-report = import ./package.nix {
+          withNixReport = false;
           pkgs = nixpkgs.legacyPackages.${system};
           shell = shells.default;
         };

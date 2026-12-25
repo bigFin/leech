@@ -28,6 +28,7 @@ BATCH_PATHS = 1024
 TIMEOUT = 180
 CHOOSER_LINES = 5000
 CHOOSER_BYTES = 850_000
+OVERLAY_PATHS = 4096
 STORE_PATH = re.compile(r'/+(?:[^/\r\n]+/)*[0-9a-z]{32}-[a-zA-Z0-9+._?=-]+\Z')
 GENERATION = re.compile(r'(.+)-([0-9]+)-link\Z')
 ROOT_ID = re.compile(r'[0-9a-f]{64}\Z')
@@ -625,6 +626,11 @@ def human_simulation(report, show_all=False, gui=False):
             lines.extend(f'  {path}' for path in report['missing_paths'])
     if gui and len(lines) > 80:
         lines = lines[:79] + ['More details are available from the CLI with --all or --json.']
+    if gui and not report['rejected'] and not report['snapshot_changed']:
+        for row in report['freed_paths'][:OVERLAY_PATHS]:
+            lines.append(f'+FREED {row["path"]}')
+        for row in report['shared_paths'][:OVERLAY_PATHS]:
+            lines.append(f'+SHARED {row["path"]}')
     return '\n'.join(map(one_line, lines))
 
 

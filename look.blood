@@ -61,6 +61,7 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
     v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(BG, 1.0)) }) }) { mut v =>
         v.col("left", ui.Box { w: .Fixed(mw + PAD), h: .Fill, pad: ui.Insets { left: PAD } }) { mut v =>
             crumbs(a, mut v, mw)
+            if a.scenario.overlay_active { overlay_banner(a, mut v, mw) }
             v.stack("map", ui.Box { w: .Fixed(mw), h: .Fixed(mh), style: v.style(ui.Style { clip_children: true }) }) { mut v => map(a, mut v, mw, mh) }
             v.on_input() { move e =>
                 match e.kind {
@@ -120,7 +121,7 @@ priv fn crumbs(a: App, mut v: ui.View<Msg>, w: f32) {
             return
         }
         if a.reading {
-            if std.os.linux() { v.button_box("nix", "Nix store", .Fixed(82.0), .Fixed(30.0), control(mut v, false), .ShowNix) }
+            if std.os.linux() && a.nix_available { v.button_box("nix", "Nix store", .Fixed(82.0), .Fixed(30.0), control(mut v, false), .ShowNix) }
             v.text("progress", "Scanning folders…    ${fixed(a.took.to_f64(), 1)} s", font(mut v, 13.0, ui.FACE_MEDIUM, 0.68))
             return
         }
@@ -129,17 +130,49 @@ priv fn crumbs(a: App, mut v: ui.View<Msg>, w: f32) {
             bg: .Some(ink(SOLID, 1.0)), border_w: 1.0, border: .Some(ink(if a.filters.query == "" { 0x392c2e } else { 0x98515a }, 1.0))
             radius: 8.0, pad: ui.Insets.xy(11.0, 6.0), caret_ink: .Some(ink(0xff988a, 1.0))
         })
-        v.field("query", if a.filters.trees { "Search worktree paths" } else if w < 600.0 { "Search paths or types" } else { "Search cleanup paths or categories" }, a.filters.query, ui.FieldSpec { w: .Fixed(std.num.min(w - (if std.os.linux() { 379.0 } else { 287.0 }), 372.0)), h: .Fixed(32.0), style: search }) { move text => .Search(move text) }
+        let show_nix = std.os.linux() && a.nix_available
+        v.field("query", if a.filters.trees { "Search worktree paths" } else if w < 600.0 { "Search paths or types" } else { "Search cleanup paths or categories" }, a.filters.query, ui.FieldSpec { w: .Fixed(std.num.min(w - (if show_nix { 379.0 } else { 287.0 }), 372.0)), h: .Fixed(32.0), style: search }) { move text => .Search(move text) }
         if a.filters.active() || a.matches_only {
             v.button_box("reset", "Reset", .Fixed(58.0), .Fixed(30.0), control(mut v, false), .ResetFilters)
         }
-        if std.os.linux() { v.button_box("nix", "Nix store", .Fixed(82.0), .Fixed(30.0), control(mut v, false), .ShowNix) }
+        if show_nix { v.button_box("nix", "Nix store", .Fixed(82.0), .Fixed(30.0), control(mut v, a.scenario.overlay_active), .ShowNix) }
         v.space()
         v.row("layout", ui.Box { w: .Fixed(190.0), style: v.style(ui.Style { bg: .Some(ink(SOLID, 1.0)), radius: 8.0, pad: ui.Insets.all(3.0) }) }) { mut v =>
             for mode in [false, true] {
                 let name = if mode { "Matches only" } else { "All files" }
                 v.button_box(name, name, .Fixed(if mode { 104.0 } else { 80.0 }), .Fixed(26.0), control(mut v, a.matches_only == mode), .Layout(mode))
             }
+        }
+    }
+}
+
+priv fn overlay_banner(a: App, mut v: ui.View<Msg>, w: f32) {
+    let pill = v.style(ui.Style {
+        bg: .Some(ink(0x0f261d, 1.0)), border_w: 1.0, border: .Some(ink(0x289968, 1.0)), radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let accent = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(2.0, 4.0)
+        color: .Some(ink(BONE, 1.0)), hover_color: .Some(ink(BONE, 1.0))
+        bg: .Some(ink(0x1b5e42, 1.0)), hover_bg: .Some(ink(0x237754, 1.0))
+    })
+    let focus_why: Option<str> = if a.picked.is_none() && std.os.linux() && a.nix_available && !a.scenario.selected.is_empty() {
+        if store_entry(a.disk.path(a.focus)) is .Some(entry) && !a.scenario.freed_paths.contains(entry) { .Some(entry.clone()) } else { .None }
+    } else { .None }
+    let reserved: f32 = 248.0 + (if focus_why.is_some() { 90.0 } else { 0.0 })
+    let freed_n = a.scenario.freed_paths.len()
+    let roots_n = a.scenario.selected.len()
+    let summary = "What-If overlay  ·  ${count_text(freed_n)} freed ${if freed_n == 1 { "path" } else { "paths" }} (${count_text(roots_n)} ${if roots_n == 1 { "root" } else { "roots" }})"
+    v.row("overlay_wrap", ui.Box { w: .Fixed(w), h: .Fixed(OVERLAY_BAR_H), pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+        v.row("overlay_chip", ui.Box { w: .Fixed(w), h: .Fixed(32.0), align: .Center, gap: 8.0, style: pill }) { mut v =>
+            v.text("overlay_dot", "●", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(ink(0x3be898, 1.0)) }))
+            v.text("overlay_text", fit(mut v, summary, std.num.max(w - reserved, 80.0), ui.Font.sized(12.5, ui.FACE_MEDIUM), .Middle), font(mut v, 12.5, ui.FACE_MEDIUM, 0.94))
+            v.space()
+            if focus_why is .Some(entry) {
+                v.button_box("why_kept_focus", "Why kept?", .Fixed(82.0), .Fixed(24.0), accent, .Scenario(.WhyKept(entry)))
+            }
+            v.button_box("back_what_if", "Back to What if?", .Fixed(116.0), .Fixed(24.0), accent, .Scenario(.OpenWhatIf))
+            v.button_box("clear_overlay", "Clear overlay", .Fixed(96.0), .Fixed(24.0), control(mut v, false), .Scenario(.ClearOverlay))
         }
     }
 }
@@ -238,15 +271,17 @@ priv fn vessels(a: App, mut v: ui.View<Msg>, cs: [Cell], from: ui.Rect, to: ui.R
     }
     for c in cs {
         if !a.liquid { break }
-        if c.group || c.level < 0.12 || c.at.w * c.at.h < 700.0 { continue }
+        let freed = c.overlay == OVERLAY_FREED
+        if c.group || (!freed && c.level < 0.12) || c.at.w * c.at.h < 700.0 { continue }
         let r = carry(c.at, from, to)
         if !on_map(r, full) { continue }
         let size = std.num.min(1.0, std.num.min(r.w, r.h) / 90.0)
-        let _ = v.paint_rect(halo_mark(r, alpha * c.seen * (0.25 + 0.75 * std.num.min(c.level, 1.0)) * (0.30 + 0.70 * size), false))
+        let strength = if freed { 0.85f32 } else { 0.25 + 0.75 * std.num.min(c.level, 1.0) }
+        let _ = v.paint_rect(halo_mark(r, alpha * c.seen * strength * (0.30 + 0.70 * size), false, freed))
     }
     for c in cs {
         if !a.liquid { break }
-        if a.picked == Option.Some(c.node) { let _ = v.paint_rect(halo_mark(carry(c.at, from, to), alpha * 0.6, true)) }
+        if a.picked == Option.Some(c.node) { let _ = v.paint_rect(halo_mark(carry(c.at, from, to), alpha * 0.6, true, false)) }
     }
     for c in cs {
         if c.group && !c.head || !c.group && (c.at.w < 46.0 || c.at.h < 22.0) { continue }
@@ -292,7 +327,7 @@ priv fn label(a: App, mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32) {
     let name = if c.node == REST { if a.matches_only { "other matches" } else { "small files" } } else { chain_name(a.disk, c) }
     let text = fit(mut v, name, if side { room - wide - 10.0 } else { room }, f, .Middle)
     if text == "" || c.node == REST && text != name { return }
-    let bright: f32 = if c.node == REST { 0.38 } else if c.group { if outer { 0.92 } else { 0.62 } } else if c.level > 0.5 { 1.0 } else { 0.74 }
+    let bright: f32 = if c.node == REST { 0.38 } else if c.overlay == OVERLAY_FREED { 1.0 } else if c.overlay == OVERLAY_KEPT { 0.48 } else if c.group { if outer { 0.92 } else { 0.62 } } else if c.level > 0.5 { 1.0 } else { 0.74 }
     let line = size * 1.35
     { let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(left, top, room + 6.0, line), color: ink(BONE, alpha * bright), font: f }) }
     if side { let _ = v.paint_text(bytes, ui.PaintText { at: ui.Rect.new(r.x + r.w - 8.0 - wide, top + 0.5, wide + 2.0, line), color: ink(BONE, alpha * bright * 0.62), font: small }) }
@@ -326,7 +361,8 @@ priv fn foot(a: App, mut v: ui.View<Msg>, w: f32) {
         }
         let right = if a.reading { "" } else { "${count_text(a.disk.files)} files in ${fixed(a.took.to_f64(), 1)} s" }
         // Describe the same target that a click opens.
-        if a.filters.trees { left = "Worktree sizes include source files. Review each one." }
+        if a.scenario.overlay_active { left = "Green marks Nix store paths freed by your What-If selection." }
+        else if a.filters.trees { left = "Worktree sizes include source files. Review each one." }
         else if a.matches_only { left = "Area shows matching folder sizes" }
         else if a.filters.active() { left = "Red shows matches in the full folder" }
         if a.mouse is .Some(at) {
@@ -335,7 +371,9 @@ priv fn foot(a: App, mut v: ui.View<Msg>, w: f32) {
                 if node != REST {
                     left = path_text(a, node)
                     let bad = a.disk.bloat(node)
-                    right = if a.disk.item_at(node) is .Some(ix) { "${size_text(a.disk.bytes(node))} ${a.disk.items[ix].kind.label()}" }
+                    right = if a.cells[i].overlay == OVERLAY_FREED { "${size_text(a.disk.bytes(node))} · would be freed" }
+                        else if a.cells[i].overlay == OVERLAY_CONTAINS { "${size_text(a.disk.bytes(node))} · contains freed paths" }
+                        else if a.disk.item_at(node) is .Some(ix) { "${size_text(a.disk.bytes(node))} ${a.disk.items[ix].kind.label()}" }
                         else if bad > 0 { "${size_text(bad)} of ${size_text(a.disk.bytes(node))} to review" } else { size_text(a.disk.bytes(node)) }
                 }
             }
@@ -682,10 +720,24 @@ priv fn card(a: App, d: Disk, node: u32, mut v: ui.View<Msg>, w: f32) {
                 v.button_box("copy", "Copy Path", .Fixed(76.0), .Fixed(26.0), plain, .CopyPath)
             }
         }
+        let node_path = d.path(node)
+        let nix_entry = store_entry(node_path)
+        let why_kept_entry: Option<str> = if std.os.linux() && a.nix_available && !a.scenario.selected.is_empty() {
+            if nix_entry is .Some(entry) && !a.scenario.freed_paths.contains(entry) { .Some(entry.clone()) } else { .None }
+        } else { .None }
+        let explore_store = a.scenario.overlay_active && node_path == "/nix/store" && d.is_dir(node) && a.focus != node
         if item is .Some(it) {
             if !a.reading && it.kind != .Tree { v.text("age", "Last change ${age_text(it.age_days(d.now))}", font(mut v, 12.5, ui.FACE_REGULAR, 0.72)) }
             v.text("back", if it.inspect_only { "Use the package manager for cleanup" } else if it.kind == .Tree { "Review only · no files will move" } else if d.bloat(node) == 0 { "Outside the current filters" } else { it.kind.remedy() }, font(mut v, 12.5, ui.FACE_REGULAR, 0.72))
         } else { v.text("back", "Leech cannot tell if you need it", font(mut v, 12.5, ui.FACE_REGULAR, 0.72)) }
+        if nix_entry is .Some(entry) && !a.scenario.selected.is_empty() {
+            if a.scenario.freed_paths.contains(entry) {
+                v.text("nix_status", "Would be freed by this What-If selection", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(ink(0x55e8a6, 0.96)) }))
+            } else {
+                let kept_msg = if a.scenario.shared_paths.contains(entry) { "Retained by another live Nix root" } else { "Not freed by this What-If selection" }
+                v.text("nix_status", kept_msg, font(mut v, 12.5, ui.FACE_MEDIUM, 0.84))
+            }
+        }
         v.spacer("gap", .Fill, .Fixed(if a.h < 695.0 { 6.0 } else { 12.0 }))
         if a.note != "" { v.text("note", a.note, font(mut v, 12.0, ui.FACE_MEDIUM, 0.9)); v.spacer("ng", .Fill, .Fixed(8.0)) }
         v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
@@ -694,6 +746,16 @@ priv fn card(a: App, d: Disk, node: u32, mut v: ui.View<Msg>, w: f32) {
                 let red = v.style(ui.Style { radius: 8.0, font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, pad: ui.Insets.xy(2.0, 5.0), opacity: if a.reading { 0.4 } else { 1.0 }, color: .Some(ink(if a.armed { DEEP } else { BONE }, 1.0)), bg: .Some(if a.armed { ink(BONE, 1.0) } else { ink(FRESH, 1.0) }), hover_bg: .Some(if a.armed { ink(0xffffff, 1.0) } else { ink(0xec2a40, 1.0) }) })
                 let text = if a.reading { "Scanning…" } else if a.busy { "Moving…" } else if a.armed { "Confirm move to Trash" } else { "Move to Trash" }
                 v.button_box("drain", text, .Fixed(w - 34.0 - 84.0), .Fixed(34.0), red, .Drain)
+            } else if why_kept_entry is .Some(entry) {
+                let why_style = v.style(ui.Style { radius: 8.0, font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, pad: ui.Insets.xy(2.0, 5.0), color: .Some(ink(BONE, 1.0)), bg: .Some(ink(0x1b5e42, 1.0)), hover_bg: .Some(ink(0x237754, 1.0)) })
+                v.button_box("why_kept", "Why kept?", .Fixed(w - 34.0 - 108.0), .Fixed(34.0), why_style, .Scenario(.WhyKept(entry)))
+                v.button_box("reveal", "Show parent", .Fixed(100.0), .Fixed(34.0), plain, .Reveal)
+                return
+            } else if explore_store {
+                let go_style = v.style(ui.Style { radius: 8.0, font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, pad: ui.Insets.xy(2.0, 5.0), color: .Some(ink(BONE, 1.0)), bg: .Some(ink(0x1b5e42, 1.0)), hover_bg: .Some(ink(0x237754, 1.0)) })
+                v.button_box("explore_store", "Explore store", .Fixed(w - 34.0 - 108.0), .Fixed(34.0), go_style, .Go(node))
+                v.button_box("reveal", "Show parent", .Fixed(100.0), .Fixed(34.0), plain, .Reveal)
+                return
             }
             v.button_box("reveal", if can_trash { "Reveal" } else if std.os.target_os() == 2 { "Show in File Explorer" } else if std.os.linux() { "Show parent" } else { "Show in Finder" }, .Fixed(if can_trash { 76.0 } else { w - 34.0 }), .Fixed(34.0), plain, .Reveal)
         }
@@ -784,7 +846,8 @@ priv fn cutaway(a: App, mut v: ui.View<Msg>, full: ui.Rect) {
             if c.depth == 0 { red = c.top }
             let active = red == layer.branch && !a.flow.large
             let large = c.node != REST && !a.disk.is_dir(c.node) && c.bytes >= 1_000_000_000
-            let flags: u32 = (c.top % 32) * 16 + (if active { 1 } else { 0 }) + (if a.hover == Option.Some(c.node) { 2 } else { 0 }) + (if large { 4 } else { 0 })
+            let ov_bits: u32 = if c.overlay == OVERLAY_FREED { 8 } else if c.overlay == OVERLAY_CONTAINS { 512 } else if c.overlay == OVERLAY_KEPT { 1024 } else { 0 }
+            let flags: u32 = (c.top % 32) * 16 + (if active { 1 } else { 0 }) + (if a.hover == Option.Some(c.node) { 2 } else { 0 }) + (if large { 4 } else { 0 }) + ov_bits
             let mark = flow_mark(bounds, time, w, h, flags.to_f32(), m.skew, m.slope, thickness)
             mark.radius = strength
             let _ = v.paint_rect(mark)
@@ -833,7 +896,8 @@ priv fn cutaway(a: App, mut v: ui.View<Msg>, full: ui.Rect) {
             }
             x = std.num.clamp(x, cx - w * 0.5, cx + w * 0.5 - width)
             let top = cy - height * 0.5
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, top, width, height), radius: 5.0, fill: ink(if layer.branch == c.top { 0x28030b } else { BG }, 0.91) })
+            let pill_bg: u32 = if c.overlay == OVERLAY_FREED { 0x0a3021 } else if layer.branch == c.top { 0x28030b } else { BG }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, top, width, height), radius: 5.0, fill: ink(pill_bg, 0.91) })
             flow_text(mut v, if c.node == REST { "Small files" } else { chain_name(a.disk, c) }, x + 7.0, top + 3.0, width - 14.0, if tall { 14.0 } else { 11.0 }, BONE)
             if tall { flow_text(mut v, size_text(c.bytes), x + 7.0, top + 23.0, width - 14.0, 12.0, 0xffc9c4) }
         }
@@ -863,6 +927,23 @@ priv fn nix_view(a: App, mut v: ui.View<Msg>) {
         }
         if a.scenario.open && a.nix_loading { return }
         if a.scenario.open && !a.scenario.preview { scenario_picker(a.scenario, a.w, mut v); return }
+        if a.scenario.open && a.scenario.preview {
+            let accent = v.style(ui.Style {
+                font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(2.0, 4.0)
+                color: .Some(ink(BONE, 1.0)), hover_color: .Some(ink(BONE, 1.0))
+                bg: .Some(ink(0x1b5e42, 1.0)), hover_bg: .Some(ink(0x237754, 1.0))
+            })
+            let freed_n = a.scenario.freed_paths.len()
+            let status = if freed_n == 0 { "No store paths would be freed for the map overlay." }
+                else if freed_n == 1 { "1 store path highlighted for the map overlay." }
+                else { "${count_text(freed_n)} store paths highlighted for the map overlay." }
+            v.row("overlay_controls", ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center }) { mut v =>
+                v.text("overlay_status", fit(mut v, status, std.num.max(a.w - 310.0, 120.0), ui.Font.sized(13.0, ui.FACE_MEDIUM), .Middle), font(mut v, 13.0, ui.FACE_MEDIUM, 0.88))
+                v.space()
+                v.button_box("toggle_overlay", if a.scenario.overlay_active { "Map overlay: On" } else { "Map overlay: Off" }, .Fixed(132.0), .Fixed(30.0), if a.scenario.overlay_active { accent } else { control(mut v, false) }, .Scenario(.ToggleOverlay))
+                v.button_box("show_on_map", "Show on map", .Fixed(108.0), .Fixed(30.0), accent, .Scenario(.ShowOnMap))
+            }
+        }
         let lines = if a.scenario.open { a.scenario.lines.view_of() } else { a.nix_lines.view_of() }
         v.scroll(if a.scenario.open { "preview_report" } else { "report" }, ui.Box { w: .Fill, h: .Fill }) { mut v =>
             for i in 0..lines.len {

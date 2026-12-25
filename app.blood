@@ -3,6 +3,7 @@ namespace leech
 
 pub const PANEL_W: f32 = 340.0
 pub const TOP_H: f32 = 100.0
+pub const OVERLAY_BAR_H: f32 = 38.0
 pub const FOOT_H: f32 = 40.0
 pub const PAD: f32 = 16.0
 
@@ -42,6 +43,7 @@ pub struct App {
     volumes: Option<Vec<Mount>> = .None
     nav_note: str = ""
     scenario: Scenario = Scenario {}
+    nix_available: bool = true
     nix_open: bool = false
     nix_loading: bool = false
     nix_lines: Vec<str> = []
@@ -94,7 +96,8 @@ pub struct App {
 }
 
 pub fn App.map_size(a: App) -> (f32, f32) {
-    (std.num.max(a.w - PANEL_W - PAD, 100.0), std.num.max(a.h - TOP_H - FOOT_H, 100.0))
+    let extra = if a.scenario.overlay_active { OVERLAY_BAR_H } else { 0.0 }
+    (std.num.max(a.w - PANEL_W - PAD, 100.0), std.num.max(a.h - TOP_H - FOOT_H - extra, 100.0))
 }
 
 fn App.map_rect(a: App) -> ui.Rect {
@@ -140,6 +143,7 @@ fn App.lay_out(mut a: App, changed: bool) {
     a.cells = move next
     if changed { a.refresh_flow() } else { a.restack() }
     a.aim()
+    a.apply_overlay()
 }
 
 /// Points every cell's liquid at the share of the cell that is bloat.
@@ -173,7 +177,13 @@ pub fn App.grew(mut a: App, reading: bool) {
 
 pub fn App.take(mut a: App, move done: Done) {
     match move done {
-        .Simulation(lines) => { a.nix_loading = false; if a.scenario.open { a.scenario.receive(lines) } }
+        .Simulation(lines) => {
+            a.nix_loading = false
+            if a.scenario.open {
+                a.scenario.receive(lines)
+                a.apply_overlay()
+            }
+        }
         .NixReport(lines) => { a.nix_loading = false; a.nix_lines = move lines }
         .Volumes(mounts) => {
             a.navigating = false
@@ -308,7 +318,12 @@ pub fn App.act(mut a: App, msg: Msg) {
     if a.bulk.pending > 0 { return }
     if a.nix_open {
         match msg {
-            .CloseNix | .Up => { a.nix_open = false; a.scenario = Scenario {} }
+            .CloseNix | .Up => {
+                a.nix_open = false
+                if a.scenario.overlay_active { a.scenario.open = false }
+                else { a.scenario = Scenario {} }
+                if a.w > 0.0 && a.h > 0.0 { a.lay_out(false) } else { a.apply_overlay() }
+            }
             .Scenario(action) => a.scenario_action(action)
             .RefreshNix if a.scenario.open => a.scenario_action(.Choose)
             .RefreshNix if !a.nix_loading => { a.nix_loading = true; a.jobs.push(.InspectNix) }
@@ -319,6 +334,10 @@ pub fn App.act(mut a: App, msg: Msg) {
     match msg {
         .ShowNix => {
             if !std.os.linux() || a.navigating || (a.busy && !a.reading) { return }
+            if !a.nix_available {
+                a.nav_note = "Nix store inspection requires Nix and leech-nix-report."
+                return
+            }
             a.armed = false
             a.bulk.review = false
             a.volumes = .None
@@ -326,6 +345,7 @@ pub fn App.act(mut a: App, msg: Msg) {
             if !a.nix_loading { a.nix_loading = true; a.jobs.push(.InspectNix) }
             return
         }
+        .Scenario(action) => { a.scenario_map_action(action); return }
         .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation => { a.navigate(msg); return }
         .Up if a.volumes.is_some() => { a.volumes = .None; return }
         .Drain | .MoveBulk | .CheckTree(_) | .Rescan if a.navigating => return

@@ -131,3 +131,50 @@ test "Nix report disarms cleanup and returns to the same map without duplicate r
     a.take(.NixReport(["Updated"]))
     assert !a.nix_open && !a.nix_loading && a.nix_lines[0] == "Updated"
 }
+
+test "Nix availability probes PATH cleanly and disables Nix UI when unavailable" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("leech-nix-probe")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let partial = std.path.join(dir.path(), "partial")
+        let full = std.path.join(dir.path(), "full")
+        let target = std.path.join(dir.path(), "real-helper")
+        std.sys.Fs.make_dir_all(partial)?
+        std.sys.Fs.make_dir_all(full)?
+        std.sys.write_text(target, "#!/bin/sh\n")?
+        assert run_tool("chmod", ["+x", target.clone()]) == ""
+
+        for name in ["nix-store", "nix"] {
+            let p1 = std.path.join(partial, name)
+            let p2 = std.path.join(full, name)
+            std.sys.write_text(p1, "#!/bin/sh\n")?
+            std.sys.write_text(p2, "#!/bin/sh\n")?
+            assert run_tool("chmod", ["+x", p1, p2]) == ""
+        }
+        // Non-executable helper must not count as available.
+        std.sys.write_text(std.path.join(partial, "leech-nix-report"), "#!/bin/sh\n")?
+        // Symlinked executable helper in full PATH must count as available.
+        std.sys.Fs.symlink(target, std.path.join(full, "leech-nix-report"))?
+
+        let env_empty = std.sys.EnvMap.from([("PATH", "")])?
+        provide { std.sys.Env.Fixed(move env_empty) } { assert !nix_available() }
+
+        let env_partial = std.sys.EnvMap.from([("PATH", partial.clone())])?
+        provide { std.sys.Env.Fixed(move env_partial) } { assert !nix_available() }
+
+        let env_full = std.sys.EnvMap.from([("PATH", full.clone())])?
+        provide { std.sys.Env.Fixed(move env_full) } { assert nix_available() }
+    }
+
+    let a = App { place: "/tmp", disk: Disk.new("/tmp", 0), nix_available: false }
+    a.resize(900.0, 640.0)
+    let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    a.act(.ShowNix)
+    assert !a.nix_open && !a.nix_loading && a.jobs.is_empty() && !a.nav_note.is_empty()
+    a.act(.Scenario(.OpenWhatIf))
+    a.act(.Scenario(.WhyKept("/nix/store/00000000000000000000000000000001-pkg")))
+    assert !a.nix_open && !a.nix_loading && a.jobs.is_empty()
+}
