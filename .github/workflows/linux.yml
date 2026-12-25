@@ -30,8 +30,41 @@ jobs:
       - name: Build the Linux package and run Blood tests
         run: nix build --no-write-lock-file -L
       - name: Scan a fixture and render with software Vulkan
+        id: smoke
         run: |
-          mesa=$(nix build --inputs-from . nixpkgs#mesa --no-link --print-out-paths)
+          package=$(readlink -e ./result)
+          mesa=$(nix build --no-write-lock-file --inputs-from . nixpkgs#mesa --no-link --print-out-paths)
           export VK_DRIVER_FILES="$mesa/share/vulkan/icd.d/lvp_icd.x86_64.json"
           test -r "$VK_DRIVER_FILES"
-          python3 tools/linux-smoke.py ./result/bin/leech
+          python3 tools/linux-smoke.py "$package/bin/leech"
+          printf 'package=%s\n' "$package" >> "$GITHUB_OUTPUT"
+      - name: Build the pinned Cachix client
+        id: cachix
+        if: >-
+          vars.LEECH_CACHIX_CACHE != '' &&
+          github.ref == 'refs/heads/main' &&
+          ((github.event_name == 'push' && !github.event.deleted) ||
+           github.event_name == 'workflow_dispatch')
+        run: |
+          nix build --no-write-lock-file --inputs-from . 'nixpkgs#cachix^bin' --out-link "$RUNNER_TEMP/leech-cachix"
+          test -x "$RUNNER_TEMP/leech-cachix-bin/bin/cachix"
+      - name: Publish the tested Linux package closure
+        # This step only runs if the gated client setup ran and succeeded.
+        if: steps.cachix.outcome == 'success'
+        shell: bash
+        env:
+          CACHIX_CACHE_NAME: ${{ vars.LEECH_CACHIX_CACHE }}
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          LEECH_PACKAGE: ${{ steps.smoke.outputs.package }}
+          LC_ALL: C
+        run: |
+          if [[ ! "$CACHIX_CACHE_NAME" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+            echo '::error::LEECH_CACHIX_CACHE must be a Cachix name, not a URL.'
+            exit 1
+          fi
+          if [[ -z "$CACHIX_AUTH_TOKEN" ]]; then
+            echo '::error::LEECH_CACHIX_CACHE is set but the CACHIX_AUTH_TOKEN secret is missing.'
+            exit 1
+          fi
+          test -x "$LEECH_PACKAGE/bin/leech"
+          "$RUNNER_TEMP/leech-cachix-bin/bin/cachix" push --omit-deriver "$CACHIX_CACHE_NAME" "$LEECH_PACKAGE"
